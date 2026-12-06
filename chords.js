@@ -95,7 +95,7 @@ class ChordManager {
 
     addChord(rootPitch, startSlot) {
         const intervals = this.getActiveIntervals();
-        const durationSlots = Math.max(1, Math.round(this.editor.selectedDuration / 0.0625));
+        const durationSlots = Math.max(1, Math.round(this.editor.selectedDuration / 0.03125));
         const maxPitch = this.editor.config.baseNote + this.editor.config.numNotes - 1;
 
         if (!this.editor.tracks[this.editor.activeTrack]) {
