@@ -912,14 +912,6 @@ class InstrumentEngine {
                 <button type="button" class="inst-fx-reset-inline">Сбросить всё</button>
             </div>
 
-            <div class="inst-fx-bitcrusher-hero">
-                <div class="bc-header">
-                    <span class="bc-badge">⚡ BITCRUSHER / LO-FI DIGITAL</span>
-                    <span class="bc-val" id="bc-hero-val">${fx.bitcrusher > 0 ? `${fx.bitcrusher}% (${Math.max(2, Math.round(8 - (fx.bitcrusher / 100) * 6))} bit)` : 'Выкл (Clean)'}</span>
-                </div>
-                <input type="range" min="0" max="100" step="1" value="${fx.bitcrusher}" data-fx="bitcrusher" data-unit="%">
-            </div>
-
             <div class="inst-fx-columns">
                 <div class="inst-fx-col">
                     <div class="inst-fx-group-title">Эквалайзер (EQ)</div>
@@ -936,6 +928,7 @@ class InstrumentEngine {
                     ${renderRow('Saturation', 'saturation', 0, 100, 1, fx.saturation, '%')}
                     ${renderRow('Overdrive', 'overdrive', 0, 100, 1, fx.overdrive, '%')}
                     ${renderRow('Distortion', 'distortion', 0, 100, 1, fx.distortion, '%')}
+					${renderRow('Bitcrusher', 'bitcrusher', 0, 100, 1, fx.bitcrusher, '%')}
                 </div>
 
                 <div class="inst-fx-col">
@@ -968,17 +961,9 @@ class InstrumentEngine {
                 const val = parseFloat(e.target.value) || 0;
                 inst.fx[key] = val;
 
-                if (key === 'bitcrusher') {
-                    const bcLabel = popup.querySelector('#bc-hero-val');
-                    if (bcLabel) {
-                        const bits = Math.max(2, Math.round(8 - (val / 100) * 6));
-                        bcLabel.textContent = val > 0 ? `${val}% (${bits} bit)` : 'Выкл (Clean)';
-                    }
-                } else {
-                    const valSpan = e.target.parentElement.querySelector('.fx-val');
-                    if (valSpan) {
-                        valSpan.textContent = (key === 'noiseGate' && val <= -95) ? 'Выкл' : `${val}${unit}`;
-                    }
+                const valSpan = e.target.parentElement.querySelector('.fx-val');
+                if (valSpan) {
+                    valSpan.textContent = (key === 'noiseGate' && val <= -95) ? 'Выкл' : `${val}${unit}`;
                 }
 
                 this.applyTrackFxSettings(trackId);
