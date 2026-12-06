@@ -48,11 +48,12 @@ async function saveStudioProject() {
 	
 class UserService {
     constructor() {
-        this.gasUrl = 'https://script.google.com/macros/s/AKfycbxQjyL6FCnnJzy0Ma3NC2FMAU3x4P7JKkeGUxv2UdLoID9lOFNruWAz_DYE1zg3hWkM/exec';
+        this.gasUrl = 'https://script.google.com/macros/s/AKfycbxYYVmJbKbEw6V0wNmXFLwzb_5qrKAlrpFSlJZhtovxL8GIiZIkEFxu-ZwVcnLBhr4c/exec';
         this.currentUser = JSON.parse(localStorage.getItem('app_user')) || null;
         this.cachedTasks = [];
         this.cachedUserProjects = [];
         this.cachedSubmissions = [];
+        this.cachedDictationStats = this.loadLocalDictationStats();
         this.currentTaskId = ''; // Храним task_id открытого задания
     }
 
@@ -60,7 +61,7 @@ class UserService {
         this.updateUI();
         this.bindEvents();
         this.ensureUserTasksModal();
-        // Фоновая предзагрузка заданий и личных работ при запуске приложения
+        // Фоновая предзагрузка заданий, личных работ и статистики диктантов при запуске приложения
         this.preloadData();
     }
 
@@ -68,9 +69,182 @@ class UserService {
         this.loadTasksFromDrive();
         if (this.currentUser) {
             this.loadUserProjectsFromDrive();
+            this.loadDictationStats();
             if (String(this.currentUser.id) === '1' && window.teacherService) {
                 window.teacherService.preloadSubmissions();
             }
+        }
+    }
+
+    getDictationCacheKey() {
+        const uid = (this.currentUser && this.currentUser.id) ? String(this.currentUser.id) : 'guest';
+        return `daw_dictation_stats_${uid}`;
+    }
+
+    getDictationMasteryKey() {
+        const uid = (this.currentUser && this.currentUser.id) ? String(this.currentUser.id) : 'guest';
+        return `daw_dictation_mastery_${uid}`;
+    }
+
+    loadLocalDictationStats() {
+        let base = { level: 1, count: 0, percent: 0, perfectCount: 0, subTier: 0 };
+        try {
+            const raw = localStorage.getItem(this.getDictationCacheKey());
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') {
+                    base.level = Math.max(1, Math.min(100, parseInt(parsed.level, 10) || 1));
+                    base.count = Math.max(0, parseInt(parsed.count, 10) || 0);
+                    base.percent = Math.max(0, Math.min(100, Math.round(parseFloat(parsed.percent) || 0)));
+                    if (parsed.perfectCount !== undefined) {
+                        base.perfectCount = Math.max(0, Math.min(5, parseInt(parsed.perfectCount, 10) || 0));
+                    }
+                    if (parsed.subTier !== undefined) {
+                        base.subTier = Math.max(-2, Math.min(2, parseInt(parsed.subTier, 10) || 0));
+                    }
+                }
+            }
+
+            // Синхронизируем с локальным ключом мастерства из dictation.js (если он свежее)
+            const rawMastery = localStorage.getItem(this.getDictationMasteryKey());
+            if (rawMastery) {
+                const mParsed = JSON.parse(rawMastery);
+                if (mParsed && parseInt(mParsed.level, 10) === base.level) {
+                    base.perfectCount = Math.max(0, Math.min(5, parseInt(mParsed.perfectCount, 10) || 0));
+                    base.subTier = Math.max(-2, Math.min(2, parseInt(mParsed.subTier, 10) || 0));
+                }
+            }
+        } catch (e) {}
+        return base;
+    }
+
+    saveLocalDictationStats(stats, syncMasteryStorage = false) {
+        const existing = this.loadLocalDictationStats();
+        const level = Math.max(1, Math.min(100, parseInt(stats.level, 10) || 1));
+        const count = Math.max(0, parseInt(stats.count, 10) || 0);
+        const percent = Math.max(0, Math.min(100, Math.round(parseFloat(stats.percent) || 0)));
+
+        const perfectCount = stats.perfectCount !== undefined
+            ? Math.max(0, Math.min(5, parseInt(stats.perfectCount, 10) || 0))
+            : (existing.level === level ? existing.perfectCount : 0);
+
+        const subTier = stats.subTier !== undefined
+            ? Math.max(-2, Math.min(2, parseInt(stats.subTier, 10) || 0))
+            : (existing.level === level ? existing.subTier : 0);
+
+        const clean = { level, count, percent, perfectCount, subTier };
+        this.cachedDictationStats = clean;
+
+        try {
+            localStorage.setItem(this.getDictationCacheKey(), JSON.stringify(clean));
+
+            // Если пришли свежие данные с сервера (GAS) — синхронизируем также локальный ключ волнового мастерства
+            if (syncMasteryStorage) {
+                let prevScore = null;
+                try {
+                    const prevM = JSON.parse(localStorage.getItem(this.getDictationMasteryKey()));
+                    if (prevM && prevM.lastScore !== undefined) prevScore = prevM.lastScore;
+                } catch (err) {}
+
+                localStorage.setItem(this.getDictationMasteryKey(), JSON.stringify({
+                    level: clean.level,
+                    perfectCount: clean.perfectCount,
+                    subTier: clean.subTier,
+                    lastScore: prevScore
+                }));
+            }
+        } catch (e) {}
+
+        return clean;
+    }
+
+    async loadDictationStats() {
+        this.cachedDictationStats = this.loadLocalDictationStats();
+
+        if (!this.currentUser || !this.currentUser.id) {
+            return { success: true, stats: this.cachedDictationStats };
+        }
+
+        try {
+            const response = await fetch(this.gasUrl, {
+                method: 'POST',
+                mode: 'cors',
+                redirect: 'follow',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify({
+                    action: 'getDictationStats',
+                    userId: this.currentUser.id,
+                    userName: this.currentUser.name || ''
+                })
+            });
+            const res = await response.json();
+            if (res && res.success && res.stats) {
+                const synced = this.saveLocalDictationStats(res.stats, true);
+                return { success: true, stats: synced };
+            }
+        } catch (e) {
+            console.warn('[Dictation] Не удалось загрузить статистику с сервера, используется локальный кэш:', e);
+        }
+
+        return { success: true, stats: this.cachedDictationStats };
+    }
+
+    async saveDictationStats(statsUpdate) {
+        // Подхватываем актуальные perfectCount и subTier из локального состояния мастерства (записанного dictation.js)
+        let masteryPerfect = statsUpdate.perfectCount;
+        let masterySubTier = statsUpdate.subTier;
+
+        try {
+            const rawMastery = localStorage.getItem(this.getDictationMasteryKey());
+            if (rawMastery) {
+                const mParsed = JSON.parse(rawMastery);
+                if (mParsed) {
+                    if (masteryPerfect === undefined && mParsed.perfectCount !== undefined) {
+                        masteryPerfect = mParsed.perfectCount;
+                    }
+                    if (masterySubTier === undefined && mParsed.subTier !== undefined) {
+                        masterySubTier = mParsed.subTier;
+                    }
+                }
+            }
+        } catch (e) {}
+
+        const clean = this.saveLocalDictationStats({
+            ...statsUpdate,
+            perfectCount: masteryPerfect,
+            subTier: masterySubTier
+        }, false);
+
+        if (!this.currentUser || !this.currentUser.id) {
+            return { success: true, stats: clean, localOnly: true };
+        }
+
+        try {
+            const response = await fetch(this.gasUrl, {
+                method: 'POST',
+                mode: 'cors',
+                redirect: 'follow',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify({
+                    action: 'updateDictationStats',
+                    userId: this.currentUser.id,
+                    userName: this.currentUser.name || '',
+                    dictation_level: clean.level,
+                    dictaion_numbers: clean.count,
+                    dictaion_percent: clean.percent,
+                    perfectCount: clean.perfectCount,
+                    subTier: clean.subTier,
+                    sessionScore: statsUpdate.sessionScore
+                })
+            });
+            const res = await response.json();
+            if (res && res.success && res.stats) {
+                this.saveLocalDictationStats(res.stats, true);
+            }
+            return res;
+        } catch (e) {
+            console.error('[Dictation] Ошибка фоновой отправки статистики в таблицу:', e);
+            return { success: false, stats: clean, message: 'Ошибка сети' };
         }
     }
 
@@ -100,11 +274,11 @@ class UserService {
         document.getElementById('btn-save-studio-project')?.addEventListener('click', () => this.saveStudioProject());
 
         document.querySelectorAll('.exercise-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => this.handleExerciseClick(e.target.dataset.type));
+            btn.addEventListener('click', (e) => this.handleExerciseClick(e.currentTarget.dataset.type));
         });
 
         document.querySelectorAll('.game-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => this.handleGameClick(e.target.dataset.type));
+            btn.addEventListener('click', (e) => this.handleGameClick(e.currentTarget.dataset.type));
         });
     }
 
@@ -161,6 +335,7 @@ class UserService {
                 console.log('[Auth] Успешный вход:', result.user);
                 this.currentUser = result.user;
                 localStorage.setItem('app_user', JSON.stringify(this.currentUser));
+                this.cachedDictationStats = this.loadLocalDictationStats();
                 this.updateUI();
 
                 // Фоновая предзагрузка данных сразу после успешной авторизации
@@ -184,6 +359,7 @@ class UserService {
         this.cachedSubmissions = [];
         this.currentTaskId = '';
         localStorage.removeItem('app_user');
+        this.cachedDictationStats = this.loadLocalDictationStats();
         this.updateUI();
     }
 
@@ -241,6 +417,7 @@ class UserService {
 
         if (this.currentUser) {
             projectsPromise = this.loadUserProjectsFromDrive().then(() => this.renderUserProjectsSelect());
+            this.loadDictationStats();
         }
 
         // 3. Обновление "Мой прогресс" и "Достижения"
@@ -403,7 +580,7 @@ class UserService {
         const rawTitle = titleInput ? titleInput.value.trim() : '';
         const comment = commentInput ? commentInput.value.trim() : '';
         
-        // Извлекаем taskId из сохраненной переменной или напрямую из слектора
+        // Извлекаем taskId из сохраненной переменной или напрямую из селектора
         const taskId = this.currentTaskId || (taskSelect ? taskSelect.value : '');
 
         if (!rawTitle) return alert('Введите название работы');
@@ -420,6 +597,9 @@ class UserService {
         let xmlData = '';
         try {
             if (typeof buildMusicXMLString === 'function') {
+				if (window.audioSampleManager) {
+					await window.audioSampleManager.syncAllSamplesToGoogleDrive(this.gasUrl, userName);
+				}
                 xmlData = buildMusicXMLString(editorInstance, title);
             } else {
                 throw new Error('Функция buildMusicXMLString не найдена');
@@ -696,13 +876,12 @@ class UserService {
     }
 
     handleExerciseClick(type) {
-		console.log(`[Exercise] Запущено упражнение: ${type}`)
+        console.log(`[Exercise] Запущено упражнение: ${type}`);
         this.closeModal('studioModal');
 		
-		if (type === 'dictation' && window.dictationManager) {
+        if (type === 'dictation' && window.dictationManager) {
             window.dictationManager.openSettingsModal();
         }
-		
     }
 
     handleGameClick(type) {
@@ -722,8 +901,11 @@ class UserService {
 }
 
 const userService = new UserService();
+window.userService = userService;
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => userService.init());
 } else {
     userService.init();
 }
+
+
