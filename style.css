@@ -2038,43 +2038,6 @@ html, body {
     color: #ffffff;
 }
 
-/* ОСОБЫЙ ВЫДЕЛЕННЫЙ БЛОК BITCRUSHER */
-.inst-fx-bitcrusher-hero {
-    background: linear-gradient(135deg, rgba(230, 126, 34, 0.18), rgba(155, 89, 182, 0.22));
-    border: 1.5px solid #f39c12;
-    box-shadow: 0 0 14px rgba(243, 156, 18, 0.2);
-    border-radius: 8px;
-    padding: 9px 12px;
-    margin-bottom: 12px;
-}
-
-.inst-fx-bitcrusher-hero .bc-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 6px;
-}
-
-.inst-fx-bitcrusher-hero .bc-badge {
-    font-size: 11.5px;
-    font-weight: 800;
-    letter-spacing: 0.6px;
-    color: #f1c40f;
-}
-
-.inst-fx-bitcrusher-hero .bc-val {
-    font-size: 11.5px;
-    font-weight: 700;
-    color: #ffffff;
-    font-variant-numeric: tabular-nums;
-}
-
-.inst-fx-bitcrusher-hero input[type="range"] {
-    width: 100%;
-    accent-color: #f39c12;
-    cursor: pointer;
-    height: 6px;
-}
 
 /* Двухколоночная сетка эффектов с длинными точными ползунками */
 .inst-fx-columns {
