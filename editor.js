@@ -1,5 +1,5 @@
 const DAW_CONFIG = {
-    cellW: 10,        // 1/16 длительность = 10px
+    cellW: 5,         // 1/32 длительность = 5px (четверть = 40px, как и раньше!)
     cellH: 20,        // Высота одной ноты
     minCellW: 3,      // Минимальная ширина (максимальное отдаление)
     maxCellW: 40,     // Максимальная ширина (максимальное приближение)
@@ -7,7 +7,7 @@ const DAW_CONFIG = {
     maxCellH: 50,     // Максимальная высота ноты (px)
     baseNote: 12,     // C1
     numNotes: 84,     // 7 октав
-    gridSize: 512,    // Всего 1/16 слотов в сетке
+    gridSize: 1024,   // Всего 1/32 слотов в сетке
     keyWidth: 0
 };
 
@@ -65,7 +65,29 @@ class PianoRoll {
         this.setupDragAndDrop();
         this.initApp();
         this.initAudio();
+
+        // Звуковой движок тембров/эффектов и окно драм-машины
+        if (typeof InstrumentEngine !== 'undefined') {
+            this.instrumentEngine = new InstrumentEngine(this);
+            window.instrumentEngine = this.instrumentEngine;
+        }
+        if (typeof DrumMachineUI !== 'undefined' && this.instrumentEngine) {
+            this.drumMachine = new DrumMachineUI(this, this.instrumentEngine);
+            window.drumMachine = this.drumMachine;
+        }
+		
+		if (typeof AudioSampleManager !== 'undefined' && this.instrumentEngine) {
+            this.audioSampleManager = new AudioSampleManager(this, this.instrumentEngine);
+            window.audioSampleManager = this.audioSampleManager;
+        }
+		
+		// Индекс нот O(1) для аудио-движка и кэш WebGL-текстур подписей нот
+        this._stepNotesIndex = new Map(); // step -> Array<{ trackKey, note }>
+        this._labelTextureCache = new Map();
+
         this.renderInitialInstruments();
+		
+		
         this.setupListeners();
         this.updateGrid();
 
@@ -102,7 +124,6 @@ class PianoRoll {
 			 if (!isDictationStarted) {
 				 this.loadProjectFromCache();
 			 }
-			 this.startAutoSaveTimer();
         this.startAutoSaveTimer();
 
         // Первичный снимок состояния
@@ -165,7 +186,7 @@ class PianoRoll {
                 start: n.start,
                 duration: n.duration,
                 dotted: !!n.dotted,
-                velocity: n.velocity || 100
+                velocity: (n.velocity !== undefined) ? n.velocity : 100
             }));
         });
 
@@ -180,7 +201,7 @@ class PianoRoll {
         }));
 
         return {
-            version: '1.0',
+            version: '1.1',
             timestamp: Date.now(),
             userId: this.getCurrentUserId(),
             title: title,
@@ -189,7 +210,8 @@ class PianoRoll {
             activeTrack: this.activeTrack,
             instrumentTypes: this.instrumentTypes,
             tracks: cleanTracks,
-            groups: cleanGroups
+            groups: cleanGroups,
+			audioMeta: this.audioSampleManager ? this.audioSampleManager.serializeForProjectMeta() : null
         };
     }
 
@@ -228,6 +250,16 @@ class PianoRoll {
             if (!project || !project.tracks) return false;
 
             this.tracks = project.tracks || {};
+			
+			if (!project.version || project.version === '1.0') {
+                Object.values(project.tracks || {}).forEach(arr => {
+                    arr.forEach(n => { n.start *= 2; n.duration *= 2; });
+                });
+                (project.groups || []).forEach(g => {
+                    (g.notePointers || []).forEach(p => { p.start *= 2; p.duration *= 2; });
+                });
+            }
+			
             this.instrumentTypes = project.instrumentTypes || { 'piano': { name: 'Piano', color: 0x4A90E2 } };
             this.activeTrack = project.activeTrack || Object.keys(this.tracks)[0] || 'piano';
 
@@ -255,6 +287,9 @@ class PianoRoll {
             this.renderInitialInstruments();
             this.updateGrid();
             this.renderNotes();
+			
+			if (project.audioMeta && this.audioSampleManager) this.audioSampleManager.restoreFromProjectMeta(project.audioMeta);
+			
             return true;
         } catch (e) {
             console.error('Ошибка загрузки проекта из кэша:', e);
@@ -271,10 +306,11 @@ class PianoRoll {
             this.activeTrack = 'piano';
             this.renderInitialInstruments();
             this.renderNotes();
-
+			
             const userId = this.getCurrentUserId();
             localStorage.removeItem(`daw_project_cache_${userId}`);
         }
+		if (this.audioSampleManager) this.audioSampleManager.clipsByTrack = {}
     }
 
     initCubaseMenu() {
@@ -464,13 +500,20 @@ class PianoRoll {
         this.renderNotes();
     }
 
-    addInstrumentToUI(id, name, color) {
+addInstrumentToUI(id, name, color) {
         const list = document.getElementById('instruments-list');
         if (!list) return;
 
-        const inst = this.instrumentTypes[id] || {};
+        if (!this.instrumentTypes[id]) {
+            this.instrumentTypes[id] = { name, color };
+        }
+        const inst = this.instrumentEngine
+            ? this.instrumentEngine.ensureTrackMeta(id)
+            : this.instrumentTypes[id];
+
         if (inst.volume === undefined) inst.volume = 100;
         if (inst.muted === undefined) inst.muted = false;
+        if (!inst.timbre) inst.timbre = 'piano';
 
         const item = document.createElement('div');
         item.className = `inst-item ${inst.muted ? 'muted-track' : ''}`;
@@ -479,53 +522,148 @@ class PianoRoll {
 
         const hexColorStr = '#' + (color || 0x4A90E2).toString(16).padStart(6, '0');
         const volIcon = (inst.muted || inst.volume === 0) ? '🔇' : '🔊';
+        const timbreLabel = this.instrumentEngine
+            ? this.instrumentEngine.getTimbreShortLabel(inst.timbre)
+            : '🎹 Пианино';
+        const isDrum = this.instrumentEngine ? this.instrumentEngine.isDrumTrack(id) : false;
 
         item.innerHTML = `
-            <span class="inst-drag-handle" title="Перетащите для изменения порядка">⋮⋮</span>
-            <span class="inst-name" title="Кликните для переименования">${name}</span>
-            <button class="inst-vol-btn ${inst.muted ? 'muted' : ''}" title="ЛКМ: Вкл/Выкл звук | Колесико: Громкость (${inst.volume}%)">${volIcon}</button>
-            <input type="color" class="inst-color-picker" value="${hexColorStr}" title="Изменить цвет">
+            <div class="inst-row-top">
+                <span class="inst-drag-handle" title="Перетащите для изменения порядка">⋮⋮</span>
+                <span class="inst-name" title="Кликните для переименования">${name}</span>
+                <input type="color" class="inst-color-picker" value="${hexColorStr}" title="Изменить цвет">
+            </div>
+
+            <div class="inst-row-tools">
+                <button type="button" class="inst-tool-btn inst-timbre-btn" title="Выбрать тембр инструмента">${timbreLabel}</button>
+                <button type="button" class="inst-tool-btn inst-open-drums-btn" style="display: ${isDrum ? 'inline-flex' : 'none'};" title="Открыть секвенсор драм-машины">🥁 Бит</button>
+                <button type="button" class="inst-tool-btn inst-fx-btn" title="Эквалайзер и эффекты дорожки">🎛 Эффект</button>
+            </div>
+
+            <div class="inst-row-fader">
+                <button type="button" class="inst-vol-btn ${inst.muted ? 'muted' : ''}" title="Вкл/Выкл звук дорожки (${inst.volume}%)">${volIcon}</button>
+                <input type="range" class="inst-vol-slider" min="0" max="100" step="1" value="${inst.volume}" title="Громкость: ${inst.volume}%">
+                <span class="inst-vol-val">${inst.volume}%</span>
+            </div>
         `;
 
+        // Выбор активной дорожки при клике по свободному месту карточки
         item.onclick = (e) => {
-            if (e.target.classList.contains('inst-color-picker') ||
-                e.target.classList.contains('inst-name-input') ||
-                e.target.classList.contains('inst-vol-btn')) {
+            if (
+                e.target.closest('button') ||
+                e.target.closest('input')
+            ) {
                 return;
             }
             this.selectTrack(id);
         };
 
+        // Кнопка "Тембр"
+        const timbreBtn = item.querySelector('.inst-timbre-btn');
+        timbreBtn.onclick = (e) => {
+            e.stopPropagation();
+            this.selectTrack(id);
+            if (this.instrumentEngine) {
+                this.instrumentEngine.openTimbrePopup(id, timbreBtn);
+            }
+        };
+
+        // Быстрая кнопка открытия сетки Драм-машины (появляется, если выбран кит ударных)
+        const openDrumsBtn = item.querySelector('.inst-open-drums-btn');
+        openDrumsBtn.onclick = (e) => {
+            e.stopPropagation();
+            this.selectTrack(id);
+            if (this.drumMachine) {
+                this.drumMachine.openForTrack(id);
+            }
+        };
+
+        // Кнопка "Эффект"
+        const fxBtn = item.querySelector('.inst-fx-btn');
+        fxBtn.onclick = (e) => {
+            e.stopPropagation();
+            this.selectTrack(id);
+            if (this.instrumentEngine) {
+                this.instrumentEngine.openEffectsPopup(id, fxBtn);
+            }
+        };
+
+        // Кнопка Динамика / Mute слева от фейдера
         const volBtn = item.querySelector('.inst-vol-btn');
+        const volSlider = item.querySelector('.inst-vol-slider');
+        const volValSpan = item.querySelector('.inst-vol-val');
+
+        // Начальная синхронизация (ползунок 0..100, но текст может быть до 150%)
+        volSlider.value = Math.min(100, inst.volume);
+        this.updateVolumeBtnUI(volBtn, item, inst, volSlider, volValSpan);
+
         volBtn.onclick = (e) => {
             e.stopPropagation();
             inst.muted = !inst.muted;
-            this.updateVolumeBtnUI(volBtn, item, inst);
+            this.updateVolumeBtnUI(volBtn, item, inst, volSlider, volValSpan);
             this.renderNotes();
         };
+		
+        // Горизонтальный фейдер громкости
+		// Позволяем тянуть мышкой правее полоски, разгоняя звук со 100% до 150%!
+        let isDraggingFader = false;
+        const updateVolFromPointer = (clientX) => {
+            const rect = volSlider.getBoundingClientRect();
+            const ratio = (clientX - rect.left) / Math.max(1, rect.width);
 
-        volBtn.onwheel = (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-
-            const delta = e.deltaY < 0 ? 5 : -5;
-            inst.volume = Math.max(0, Math.min(100, inst.volume + delta));
-
-            if (inst.volume > 0 && inst.muted && e.deltaY < 0) {
-                inst.muted = false;
+            let newVol;
+            if (ratio <= 1) {
+                newVol = Math.round(Math.max(0, ratio) * 100);
+            } else {
+                // Каждые +60px вправо за пределами полоски добавляют до +50% форсажа (максимум 150%)
+                const extraPx = clientX - rect.right;
+                const boost = Math.min(50, Math.round((extraPx / 60) * 50));
+                newVol = 100 + boost;
             }
 
-            this.updateVolumeBtnUI(volBtn, item, inst);
-            this.showVelocityTooltip(`Громкость: ${inst.volume}%`, e.clientX, e.clientY);
-
-            clearTimeout(this.volTooltipTimer);
-            this.volTooltipTimer = setTimeout(() => this.hideVelocityTooltip(), 800);
+            inst.volume = Math.max(0, Math.min(150, newVol));
+            if (inst.volume > 0 && inst.muted) inst.muted = false;
+            this.updateVolumeBtnUI(volBtn, item, inst, volSlider, volValSpan);
         };
 
-        volBtn.onmouseleave = () => {
-            this.hideVelocityTooltip();
-        };
+        volSlider.addEventListener('mousedown', (e) => {
+            e.stopPropagation();
+            item.draggable = false;
+            isDraggingFader = true;
+            updateVolFromPointer(e.clientX);
 
+            const onMove = ( moveEvt ) => {
+                if (!isDraggingFader) return;
+                updateVolFromPointer(moveEvt.clientX);
+            };
+            const onUp = () => {
+                isDraggingFader = false;
+                item.draggable = true;
+                window.removeEventListener('mousemove', onMove);
+                window.removeEventListener('mouseup', onUp);
+            };
+
+            window.addEventListener('mousemove', onMove);
+            window.addEventListener('mouseup', onUp);
+        });
+
+        volSlider.oninput = (e) => {
+            e.stopPropagation();
+            if (!isDraggingFader) {
+                inst.volume = Math.max(0, Math.min(100, parseInt(e.target.value, 10) || 0));
+                this.updateVolumeBtnUI(volBtn, item, inst, volSlider, volValSpan);
+            }
+        };
+		
+
+        volSlider.addEventListener('mouseup', () => {
+            item.draggable = true;
+        });
+        volSlider.addEventListener('mouseleave', () => {
+            item.draggable = true;
+        });
+
+        // Переименование дорожки кликом по имени
         const nameSpan = item.querySelector('.inst-name');
         nameSpan.onclick = (e) => {
             e.stopPropagation();
@@ -555,6 +693,7 @@ class PianoRoll {
             };
         };
 
+        // Выбор цвета дорожки
         const colorPicker = item.querySelector('.inst-color-picker');
         colorPicker.oninput = (e) => {
             const newColorHex = parseInt(e.target.value.replace('#', ''), 16);
@@ -565,6 +704,10 @@ class PianoRoll {
         };
 
         item.ondragstart = (e) => {
+            if (document.activeElement === volSlider) {
+                e.preventDefault();
+                return;
+            }
             item.classList.add('dragging');
             e.dataTransfer.effectAllowed = 'move';
         };
@@ -582,14 +725,23 @@ class PianoRoll {
         };
     }
 
-    updateVolumeBtnUI(volBtn, itemEl, inst) {
+    updateVolumeBtnUI(volBtn, itemEl, inst, volSlider = null, volValSpan = null) {
         const isMuted = inst.muted || inst.volume === 0;
         volBtn.textContent = isMuted ? '🔇' : '🔊';
         volBtn.classList.toggle('muted', isMuted);
         itemEl.classList.toggle('muted-track', inst.muted);
-        volBtn.title = `ЛКМ: Вкл/Выкл звук | Колесико: Громкость (${inst.volume}%)`;
-    }
+        volBtn.title = `Вкл/Выкл звук (${inst.volume}%)`;
 
+        if (volSlider) {
+            volSlider.value = Math.min(100, inst.volume); // Визуально упирается вправо на 100%
+            volSlider.title = `Громкость: ${inst.volume}% (тяните правее для форсажа до 150%)`;
+        }
+        if (volValSpan) {
+            volValSpan.textContent = `${inst.volume}%`;
+            volValSpan.classList.toggle('overdrive-boost', inst.volume > 100);
+        }
+    }
+   
     setupDragAndDrop() {
         const list = document.getElementById('instruments-list');
         if (!list) return;
@@ -644,7 +796,7 @@ class PianoRoll {
         const [beatsStr, beatTypeStr] = timeSigVal.split('/');
         const beats = parseInt(beatsStr) || 4;
         const beatType = parseInt(beatTypeStr) || 4;
-        const slotsPerMeasure = beats * (16 / beatType);
+        const slotsPerMeasure = beats * (32 / beatType);
 
         const requiredMeasures = Math.max(32, Math.ceil(maxEndSlot / slotsPerMeasure) + 8);
         const newGridSize = requiredMeasures * slotsPerMeasure;
@@ -778,80 +930,92 @@ class PianoRoll {
     }
 
     initAudio() {
-        this.reverb = new Tone.Reverb({
-            decay: 1.5,
-            wet: 0.3
-        }).toDestination();
+        // Увеличиваем размер аудио-буфера для стабильной работы множества дорожек и эффектов без треска
+        try {
+            Tone.context.lookAhead = 0.08; // 80 мс упреждающего планирования без проглатывания нот
+        } catch (e) {}
 
-        this.synth = new Tone.Sampler({
-            urls: {
-                A1: "A1.mp3",
-                C3: "C3.mp3",
-                C4: "C4.mp3",
-                A4: "A4.mp3",
-                C5: "C5.mp3",
-                C6: "C6.mp3",
-                A6: "A6.mp3"
-            },
-            baseUrl: "https://tonejs.github.io/audio/salamander/",
-            onload: () => {
-                console.log("Сэмплы рояля успешно загружены!");
-            }
-        }).connect(this.reverb);
-
-        this.metronomeClick = new Tone.MembraneSynth().toDestination();
+        // Метроном с легким синтезатором
+        this.metronomeClick = null;
         Tone.Transport.bpm.value = 120;
+        this._lastScheduledStep = -1;
 
         Tone.Transport.scheduleRepeat((time) => {
             const currentTicks = Tone.Transport.ticks;
             const ppq = Tone.Transport.PPQ;
-            this.currentStep = Math.floor(currentTicks / (ppq / 4));
+            const step = Math.floor(currentTicks / (ppq / 8));
 
-            const progress = this.currentStep * this.config.cellW;
-            this.updatePlayhead(progress);
+            // Защита от повторного срабатывания одного и того же шага
+            if (step === this._lastScheduledStep) return;
+            this._lastScheduledStep = step;
+            this.currentStep = step;
 
-            if (this.isMetronomeOn && this.currentStep % 4 === 0) {
-                const pitch = this.currentStep % 16 === 0 ? "C5" : "C4";
-                this.metronomeClick.triggerAttackRelease(pitch, "32n", time);
+            // ВАЖНО: Отрисовку графики PixiJS синхронизируем с видеокадром отдельно от аудио-таймера!
+            const progressPx = step * this.config.cellW;
+            Tone.Draw.schedule(() => {
+                this.updatePlayhead(progressPx);
+            }, time);
+
+            if (this.isMetronomeOn && step % 8 === 0) {
+                if (!this.metronomeClick) {
+                    this.metronomeClick = new Tone.MembraneSynth({
+                        octaves: 4,
+                        pitchDecay: 0.02,
+                        envelope: { attack: 0.001, decay: 0.08, sustain: 0, release: 0.02 }
+                    }).toDestination();
+                }
+                const pitch = step % 32 === 0 ? "C5" : "C4";
+                this.metronomeClick.triggerAttackRelease(pitch, "32n", time, 0.6);
             }
 
-            Object.keys(this.tracks).forEach(trackKey => {
-                if (trackKey === 'harmony' && this.harmonyManager && this.harmonyManager.isMuted) {
-                    return;
-                }
+            const stepDurSec = Tone.Transport.toSeconds("32n");
+            const bucket = this._stepNotesIndex ? this._stepNotesIndex.get(step) : null;
 
-                const trackInst = this.instrumentTypes[trackKey];
-                if (trackInst && trackInst.muted) {
-                    return;
-                }
+            if (bucket && bucket.length > 0) {
+                for (let i = 0; i < bucket.length; i++) {
+                    const { trackKey, note } = bucket[i];
 
-                const trackVolumeFactor = trackInst ? (trackInst.volume ?? 100) / 100 : 1.0;
-
-                this.tracks[trackKey].forEach(note => {
-                    if (note.start === this.currentStep) {
-                        const freq = Tone.Frequency(note.pitch, "midi").toNote();
-                        const durationSec = Tone.Transport.toSeconds("16n") * note.duration;
-                        const finalVel = ((note.velocity || 100) / 127) * trackVolumeFactor;
-
-                        this.synth.triggerAttackRelease(freq, durationSec, time, finalVel);
+                    if (trackKey === 'harmony' && this.harmonyManager && this.harmonyManager.isMuted) {
+                        continue;
                     }
-                });
-            });
-        }, "16n");
-    }
 
+                    const trackInst = this.instrumentTypes[trackKey];
+                    if (trackInst && (trackInst.muted || trackInst.volume === 0)) {
+                        continue;
+                    }
+
+                    const trackVolumeFactor = trackInst ? (trackInst.volume ?? 100) / 100 : 1.0;
+                    const durationSec = stepDurSec * note.duration;
+                    const finalVel = ((note.velocity ?? 100) / 127) * trackVolumeFactor;
+
+                    if (this.instrumentEngine) {
+                        this.instrumentEngine.triggerTrackNote(trackKey, note.pitch, durationSec, time, finalVel);
+                    }
+                }
+            }
+        }, "32n");
+    }
+	
     playNotePreview(pitch, velocity = 100) {
         if (Tone.context.state !== 'running') Tone.start();
-        const freq = Tone.Frequency(pitch, "midi").toFrequency();
-        const normVel = Math.max(0.1, velocity / 127);
-        this.synth.triggerAttackRelease(freq, "16n", undefined, normVel);
+        const trackInst = this.instrumentTypes[this.activeTrack];
+        const trackVolFactor = trackInst ? (trackInst.volume ?? 100) / 100 : 1.0;
+        const normVel = Math.max(0.1, (velocity / 127) * trackVolFactor);
+
+        if (this.instrumentEngine) {
+            const durSec = Tone.Transport.toSeconds("32n") * 2;
+            this.instrumentEngine.triggerTrackNote(this.activeTrack, pitch, durSec, undefined, normVel);
+        } else {
+            const freq = Tone.Frequency(pitch, "midi").toFrequency();
+            this.synth.triggerAttackRelease(freq, "32n", undefined, normVel);
+        }
     }
 
     getSnapStepSlots() {
         if (this.baseDuration >= 0.25) {
-            return 4;
+            return 8;
         }
-        return Math.max(1, Math.round(this.selectedDuration / 0.0625));
+        return Math.max(1, Math.round(this.selectedDuration / 0.03125));
     }
 
     updateGrid() {
@@ -860,7 +1024,7 @@ class PianoRoll {
         const beats = parseInt(beatsStr) || 4;
         const beatType = parseInt(beatTypeStr) || 4;
 
-        const beatWidthPx = (16 / beatType) * this.config.cellW;
+        const beatWidthPx = (32 / beatType) * this.config.cellW;
         const measureWidthPx = beats * beatWidthPx;
 
         const snapStepSlots = this.getSnapStepSlots();
@@ -893,7 +1057,7 @@ class PianoRoll {
         const beats = parseInt(beatsStr) || 4;
         const beatType = parseInt(beatTypeStr) || 4;
 
-        const slotsPerBeat = 16 / beatType;
+        const slotsPerBeat = 32 / beatType;
         const beatsPerMeasure = beats * slotsPerBeat;
         const measureWidthPx = beatsPerMeasure * this.config.cellW;
         const totalMeasures = Math.ceil(this.config.gridSize / beatsPerMeasure);
@@ -951,6 +1115,13 @@ class PianoRoll {
                 if (this.measuresLayer) {
                     this.measuresLayer.y = container.scrollTop;
                 }
+                // Если включены подписи нот — плавно дорисовываем их для новой видимой области экрана
+                if (this.noteLabelMode !== 0) {
+                    clearTimeout(this._scrollLabelsTimer);
+                    this._scrollLabelsTimer = setTimeout(() => {
+                        this.renderNotes();
+                    }, 90);
+                }
             });
 
             container.addEventListener('wheel', (e) => {
@@ -1005,15 +1176,27 @@ class PianoRoll {
 
         this.bindEvent('btn-play', 'click', async () => {
             await Tone.start();
+            if (this.instrumentEngine) {
+                this.instrumentEngine.ensureAudioEngineReady();
+                await this.instrumentEngine.decodeAllPendingBuffers();
+                Object.keys(this.tracks).forEach(tid => this.instrumentEngine.getOrCreateTrackChain(tid));
+            }
             Tone.Transport.start();
+			if (this.audioSampleManager) {
+                this.audioSampleManager.startRealtimeAudioPlayback(this.currentStep);
+            }
             this.isPlaying = true;
             document.getElementById('btn-play')?.classList.add('active');
         });
 
         this.bindEvent('btn-stop', 'click', () => {
             Tone.Transport.stop();
+			if (this.audioSampleManager) {
+                this.audioSampleManager.stopAllAudioPlayback();
+            }
             Tone.Transport.seconds = 0;
             this.currentStep = 0;
+            this._lastScheduledStep = -1;
             this.updatePlayhead(0);
             this.isPlaying = false;
             document.getElementById('btn-play')?.classList.remove('active');
@@ -1023,6 +1206,7 @@ class PianoRoll {
         this.bindEvent('btn-to-start', 'click', () => {
             Tone.Transport.seconds = 0;
             this.currentStep = 0;
+            this._lastScheduledStep = -1;
             this.updatePlayhead(0);
         });
 
@@ -1204,25 +1388,24 @@ class PianoRoll {
                         return;
                     }
 
-                    this.playNotePreview(foundNote.pitch, foundNote.velocity || 100);
-
-                    if (this.isVelocityMode) {
-                        this.isChangingVelocity = true;
+                    // 1. Сначала проверяем двойной клик для удаления ноты (работает и в режиме Velocity!)
+                    if (e.detail === 2) {
                         this.saveState();
-                        this.velocityStartData = {
-                            startY: e.clientY,
-                            notes: Array.from(this.selectedNotes).map(n => ({
-                                note: n,
-                                originalVel: n.velocity || 100
-                            }))
-                        };
+                        if (this.selectedNotes.has(foundNote)) {
+                            this.selectedNotes.forEach(note => this.removeNoteObject(note));
+                            this.selectedNotes.clear();
+                        } else {
+                            this.removeNoteObject(foundNote);
+                        }
                         this.renderNotes();
                         return;
                     }
 
+                    this.playNotePreview(foundNote.pitch, foundNote.velocity ?? 100);
+
+                    // 2. Проверяем удлинение за левый или правый край ноты (работает и в режиме Velocity!)
                     const noteStartX = foundNote.start * this.config.cellW;
                     const noteEndX = (foundNote.start + foundNote.duration) * this.config.cellW;
-
                     const isRightEdge = x > noteEndX - 6;
                     const isLeftEdge = x < noteStartX + 6;
 
@@ -1230,7 +1413,6 @@ class PianoRoll {
                         this.saveState();
                         this.resizingNote = foundNote;
                         this.resizeSide = isRightEdge ? 'right' : 'left';
-
                         this.resizeStartData = {
                             startSlot: timeSlot,
                             notes: Array.from(this.selectedNotes).map(n => ({
@@ -1239,20 +1421,39 @@ class PianoRoll {
                                 originalDuration: n.duration
                             }))
                         };
-                    } else {
-                        this.isMultiDragging = true;
+                        this.renderNotes();
+                        return;
+                    }
+
+                    // 3. Если включен режим Громкости и тянем за центр ноты — меняем Velocity
+                    if (this.isVelocityMode) {
+                        this.isChangingVelocity = true;
                         this.saveState();
-                        this.dragStartData = {
-                            slot: timeSlot,
-                            pitch: pitch,
+                        this.velocityStartData = {
+                            startY: e.clientY,
                             notes: Array.from(this.selectedNotes).map(n => ({
                                 note: n,
-                                originalStart: n.start,
-                                originalPitch: n.pitch
+                                originalVel: (n.velocity !== undefined) ? n.velocity : 100
                             }))
                         };
+                        this.renderNotes();
+                        return;
                     }
+
+                    // 4. Иначе — обычное перетаскивание нот
+                    this.isMultiDragging = true;
+                    this.saveState();
+                    this.dragStartData = {
+                        slot: timeSlot,
+                        pitch: pitch,
+                        notes: Array.from(this.selectedNotes).map(n => ({
+                            note: n,
+                            originalStart: n.start,
+                            originalPitch: n.pitch
+                        }))
+                    };
                     this.renderNotes();
+
                 } else {
                     if (!e.shiftKey) {
                         this.selectedNotes.clear();
@@ -1278,20 +1479,6 @@ class PianoRoll {
                 }
             }
 
-            // Удаление нот двойным кликом ЛКМ
-            if (e.detail === 2 && foundNote) {
-                this.saveState();
-
-                if (this.selectedNotes.has(foundNote)) {
-                    this.selectedNotes.forEach(note => this.removeNoteObject(note));
-                    this.selectedNotes.clear();
-                } else {
-                    this.removeNoteObject(foundNote);
-                }
-
-                this.renderNotes();
-                return;
-            }
         };
 
         window.onmousemove = (e) => {
@@ -1611,7 +1798,7 @@ class PianoRoll {
     }
 
     addNote(pitch, start) {
-        let durationSlots = Math.max(1, Math.round(this.selectedDuration / 0.0625));
+        let durationSlots = Math.max(1, Math.round(this.selectedDuration / 0.03125));
         if (this.hasDotted) {
             durationSlots = Math.round(durationSlots * 1.5);
         }
@@ -1702,6 +1889,16 @@ class PianoRoll {
     // --- ОСНОВНАЯ ОТРИСОВКА (НОТЫ, КОНТУРНОЕ СВЕЧЕНИЕ, СВЯЗКИ, СКЛАД И ГАРМОНИЯ) ---
 
     renderNotes() {
+		
+		this.rebuildPlaybackIndex();
+
+        const editorContainer = document.getElementById('editor-container');
+        const viewLeft = editorContainer ? Math.max(0, editorContainer.scrollLeft - 400) : 0;
+        const viewRight = editorContainer ? (editorContainer.scrollLeft + editorContainer.clientWidth + 400) : Infinity;
+
+        // Отдельный легкий контейнер под спрайты подписей нот
+        this.labelsSubLayer = new PIXI.Container();
+		
         this.updateGridSize();
         this.notesLayer.removeChildren();
 
@@ -1714,6 +1911,7 @@ class PianoRoll {
         this.notesLayer.addChild(bgGraphics);
         this.notesLayer.addChild(groupLinksGraphics);
         this.notesLayer.addChild(activeGraphics);
+		this.notesLayer.addChild(this.labelsSubLayer);
 
         const harmonyNotes = this.tracks['harmony'] || [];
         const chordBlocks = this.groupHarmonyNotesIntoChords(harmonyNotes);
@@ -1784,7 +1982,7 @@ class PianoRoll {
             const w = n.duration * this.config.cellW;
 
             const isSelected = this.selectedNotes && this.selectedNotes.has(n);
-            const noteVel = n.velocity || 100;
+            const noteVel = (n.velocity !== undefined) ? n.velocity : 100;
 
             const parentGroup = this.groups ? this.groups.find(g => g.notes.includes(n)) : null;
 
@@ -1827,31 +2025,18 @@ class PianoRoll {
             activeGraphics.drawRoundedRect(x + 1, y + 1, w - 2, this.config.cellH - 2, 3);
             activeGraphics.endFill();
 
-            const labelStr = this.getNoteLabelText(n.pitch);
-            if (labelStr) {
-                const minNoteWidthToDraw = 16;
-
-                if (w >= minNoteWidthToDraw) {
+            // Рисуем подпись ТОЛЬКО если включен режим подписей и нота попадает в видимое окно экрана!
+            if (this.noteLabelMode !== 0 && (x + w >= viewLeft) && (x <= viewRight) && w >= 16) {
+                const labelStr = this.getNoteLabelText(n.pitch);
+                if (labelStr) {
                     const fontSize = Math.max(9, Math.min(12, Math.floor(this.config.cellH * 0.55)));
+                    const tex = this.getCachedLabelTexture(labelStr, fontSize);
 
-                    const pixiText = new PIXI.Text(labelStr, {
-                        fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif',
-                        fontSize: fontSize,
-                        fontWeight: '700',
-                        fill: 0xFFFFFF,
-                        stroke: 0x000000,
-                        strokeThickness: 2,
-                        lineJoin: 'round',
-                        align: 'left'
-                    });
-
-                    pixiText.resolution = Math.max(2, window.devicePixelRatio || 1);
-
-                    if (pixiText.width <= w - 4) {
-                        pixiText.x = Math.round(x + 4);
-                        pixiText.y = Math.round(y + (this.config.cellH - pixiText.height) / 2);
-
-                        this.notesLayer.addChild(pixiText);
+                    if (tex && tex.width <= w - 4) {
+                        const sprite = new PIXI.Sprite(tex);
+                        sprite.x = Math.round(x + 4);
+                        sprite.y = Math.round(y + (this.config.cellH - tex.height) / 2);
+                        this.labelsSubLayer.addChild(sprite);
                     }
                 }
             }
@@ -2208,6 +2393,64 @@ class PianoRoll {
             });
         }
     }
+	
+	/**
+     * Пересобирает быстрый индекс нот по шагам времени: Map<step, Array<{ trackKey, note }>>.
+     * Вызывается автоматически при любом изменении нот (в renderNotes),
+     * обеспечивая мгновенную выборку O(1) в аудио-потоке даже на 10 000+ нот.
+     */
+    rebuildPlaybackIndex() {
+        if (!this._stepNotesIndex) this._stepNotesIndex = new Map();
+        this._stepNotesIndex.clear();
+
+        const trackKeys = Object.keys(this.tracks || {});
+        for (let t = 0; t < trackKeys.length; t++) {
+            const trackKey = trackKeys[t];
+            // В режиме диктанта не озвучиваем скрытый эталон, пока идет запись, если он замьючен,
+            // но индекс строим для всех треков — фильтрация Mute идет мгновенно при триггере
+            const notes = this.tracks[trackKey];
+            if (!notes || notes.length === 0) continue;
+
+            for (let i = 0; i < notes.length; i++) {
+                const note = notes[i];
+                const step = note.start;
+                let bucket = this._stepNotesIndex.get(step);
+                if (!bucket) {
+                    bucket = [];
+                    this._stepNotesIndex.set(step, bucket);
+                }
+                bucket.push({ trackKey, note });
+            }
+        }
+    }
+
+    /**
+     * Возвращает закэшированную WebGL-текстуру для текста подписи ноты,
+     * чтобы не создавать сотни тяжелых Canvas-текстур PIXI.Text при каждом перерисовывании.
+     */
+    getCachedLabelTexture(labelStr, fontSize) {
+        if (!this._labelTextureCache) this._labelTextureCache = new Map();
+        const key = `${labelStr}_${fontSize}`;
+
+        if (!this._labelTextureCache.has(key)) {
+            const tempText = new PIXI.Text(labelStr, {
+                fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif',
+                fontSize: fontSize,
+                fontWeight: '700',
+                fill: 0xFFFFFF,
+                stroke: 0x000000,
+                strokeThickness: 2,
+                lineJoin: 'round',
+                align: 'left'
+            });
+            tempText.resolution = Math.max(2, window.devicePixelRatio || 1);
+            const texture = this.app.renderer.generateTexture(tempText);
+            tempText.destroy(); // Удаляем временный Canvas, оставляя только быструю GPU-текстуру
+            this._labelTextureCache.set(key, texture);
+        }
+
+        return this._labelTextureCache.get(key);
+    }
 
     // --- VELOCITY, ПОДПИСИ И ВСПОМОГАТЕЛЬНЫЕ МЕТОДЫ ---
 
@@ -2276,17 +2519,22 @@ class PianoRoll {
     getNoteLabelText(pitch) {
         if (this.noteLabelMode === 0) return '';
 
-        const index = pitch % 12;
+        // Если активна дорожка ударных — выводим короткое имя барабана вместо названия ноты
+        if (this.instrumentEngine && this.instrumentEngine.isDrumTrack(this.activeTrack)) {
+            const inst = this.instrumentTypes[this.activeTrack];
+            const kit = this.instrumentEngine.getKitDefinition(inst?.timbre);
+            const pad = kit?.pads.find(p => p.midi === pitch);
+            if (pad) return pad.name.split(' ')[0]; // Например: "Kick", "Snare", "808", "Trap"
+        }
 
+        const index = pitch % 12;
         if (this.noteLabelMode === 1) {
             const octave = Math.floor(pitch / 12) - 1;
             return `${NOTE_NAMES_LATIN[index]}${octave}`;
         }
-
         if (this.noteLabelMode === 2) {
             return NOTE_NAMES_RU[index];
         }
-
         return '';
     }
 
@@ -2331,17 +2579,32 @@ class PianoRoll {
         return chords;
     }
 
-    playChordPreviewByPitches(pitches, duration = '2n') {
-        if (!this.synth || !pitches || pitches.length === 0) return;
+    playChordPreviewByPitches(pitches, duration = '8n') {
+        if (!pitches || pitches.length === 0) return;
+        if (Tone.context.state !== 'running') Tone.start();
 
-        try {
-            const noteNames = pitches.map(p => Tone.Frequency(p, "midi").toNote());
-            this.synth.triggerAttackRelease(noteNames, duration);
-        } catch (err) {
-            console.warn('Ошибка при предпрослушивании аккорда:', err);
+        const trackInst = this.instrumentTypes[this.activeTrack];
+        const trackVolFactor = trackInst ? (trackInst.volume ?? 100) / 100 : 1.0;
+        const normVel = Math.max(0.1, Math.min(1.5, (85 / 127) * trackVolFactor));
+
+        if (this.instrumentEngine) {
+            const durSec = Tone.Time(duration).toSeconds();
+            pitches.forEach(pitch => {
+                this.instrumentEngine.triggerTrackNote(this.activeTrack, pitch, durSec, undefined, normVel);
+            });
+            return;
+        }
+
+        if (this.synth) {
+            try {
+                const noteNames = pitches.map(p => Tone.Frequency(p, "midi").toNote());
+                this.synth.triggerAttackRelease(noteNames, duration);
+            } catch (err) {
+                console.warn('Ошибка при предпрослушивании аккорда:', err);
+            }
         }
     }
-
+	
     initHoverTooltip() {
         let tooltip = document.getElementById('note-hover-tooltip');
         if (!tooltip) {
@@ -2540,7 +2803,7 @@ class PianoRoll {
             startOffset: n.start - minStart,
             duration: n.duration,
             dotted: n.dotted || false,
-            velocity: n.velocity || 100
+            velocity: (n.velocity !== undefined) ? n.velocity : 100
         }));
     }
 
@@ -2557,7 +2820,7 @@ class PianoRoll {
                 start: targetSlot + item.startOffset,
                 duration: item.duration,
                 dotted: item.dotted,
-                velocity: item.velocity || 100
+                velocity: (item.velocity !== undefined) ? item.velocity : 100
             };
             currentTrack.push(newNote);
             this.selectedNotes.add(newNote);
@@ -2584,7 +2847,7 @@ class PianoRoll {
                 start: maxEnd + (n.start - minStart),
                 duration: n.duration,
                 dotted: n.dotted || false,
-                velocity: n.velocity || 100
+                velocity: (n.velocity !== undefined) ? n.velocity : 100
             };
             currentTrack.push(duplicatedNote);
             newSelection.add(duplicatedNote);
@@ -2678,9 +2941,14 @@ class PianoRoll {
             return divider;
         };
 
+        const cardEl = document.querySelector(`.inst-item[data-type="${trackId}"]`) || document.body;
         menu.appendChild(createItem('Копировать', '📋', () => this.duplicateTrack(trackId)));
-        menu.appendChild(createItem('Эффекты (EQ, Reverb...)', '🎛️', () => {}, true, 'Скоро'));
-        menu.appendChild(createItem('Тембр', '🎹', () => {}, true, 'Скоро'));
+        menu.appendChild(createItem('Тембр', '🎹', () => this.instrumentEngine?.openTimbrePopup(trackId, cardEl)));
+        menu.appendChild(createItem('Эффекты (EQ, Reverb...)', '🎛️', () => this.instrumentEngine?.openEffectsPopup(trackId, cardEl)));
+        if (this.instrumentEngine && this.instrumentEngine.isDrumTrack(trackId)) {
+            menu.appendChild(createItem('Окно драм-машины', '🥁', () => this.drumMachine?.openForTrack(trackId)));
+        }
+		
         menu.appendChild(createItem('VST-плагин', '🔌', () => {}, true, 'Скоро'));
         menu.appendChild(createItem('MIDI клавиатура', '⌨️', () => {}, true, 'Скоро'));
 
@@ -2880,7 +3148,10 @@ class PianoRoll {
             name: newName,
             color: newColor,
             volume: sourceInst.volume ?? 100,
-            muted: sourceInst.muted ?? false
+            muted: sourceInst.muted ?? false,
+            timbre: sourceInst.timbre || 'piano',
+            fx: sourceInst.fx ? JSON.parse(JSON.stringify(sourceInst.fx)) : undefined,
+            drumParams: sourceInst.drumParams ? JSON.parse(JSON.stringify(sourceInst.drumParams)) : undefined
         };
 
         this.tracks[newId] = clonedNotes;
@@ -2909,6 +3180,8 @@ class PianoRoll {
 
             delete this.instrumentTypes[trackId];
             delete this.tracks[trackId];
+			
+			if (this.audioSampleManager) this.audioSampleManager.clipsByTrack = {};
 
             const itemEl = document.querySelector(`.inst-item[data-type="${trackId}"]`);
             if (itemEl) itemEl.remove();
@@ -2920,8 +3193,109 @@ class PianoRoll {
                 this.renderNotes();
             }
         }
+		
     }
 }
+
+// --- АВТОМАТИЧЕСКАЯ СИНХРОНИЗАЦИЯ ТЕМБРОВ И ЭФФЕКТОВ ДОРОЖЕК С MUSICXML ---
+(function installMusicXMLTrackFxBridge() {
+    if (typeof window.buildMusicXMLString === 'function' && !window._amadeusXmlWrapped) {
+        window._amadeusXmlWrapped = true;
+        const origBuild = window.buildMusicXMLString;
+
+        window.buildMusicXMLString = function(editor, title) {
+            let xml = origBuild(editor, title);
+            if (!xml || !editor) return xml;
+
+            try {
+                const orderedIds = editor.getOrderedTracks ? editor.getOrderedTracks() : Object.keys(editor.tracks);
+                const tracksMeta = orderedIds.map((id, index) => {
+                    const inst = editor.instrumentTypes[id] || {};
+                    return {
+                        partIndex: index,
+                        id,
+                        name: inst.name || `Track ${index + 1}`,
+                        color: inst.color ?? 0x4A90E2,
+                        volume: inst.volume ?? 100,
+                        muted: !!inst.muted,
+                        timbre: inst.timbre || 'piano',
+                        drumGridDiv: inst.drumGridDiv || 8,
+                        samplerSourceId: inst.samplerSourceId || null,
+                        samplerRootMidi: inst.samplerRootMidi || 60,
+                        fx: inst.fx || null,
+                        drumParams: inst.drumParams || null
+                    };
+                });
+
+                const audioMeta = editor.audioSampleManager ? editor.audioSampleManager.serializeForProjectMeta() : null;
+				const encodedMeta = encodeURIComponent(JSON.stringify({ slotBase: 32, tracksMeta, audioMeta }));
+                // Стандартный тег MusicXML <identification><miscellaneous>, игнорируемый сторонними нотными редакторами
+                const metaTag = `\n  <identification>\n    <miscellaneous>\n      <miscellaneous-field name="amadeus-daw-fx">${encodedMeta}</miscellaneous-field>\n    </miscellaneous>\n  </identification>`;
+
+                if (xml.includes('<part-list>')) {
+                    xml = xml.replace('<part-list>', `${metaTag}\n  <part-list>`);
+                }
+            } catch (err) {
+                console.warn('[MusicXML FX] Ошибка записи метаданных эффектов:', err);
+            }
+            return xml;
+        };
+    }
+
+    if (typeof window.importMusicXML === 'function' && !window._amadeusImportXmlWrapped) {
+        window._amadeusImportXmlWrapped = true;
+        const origImport = window.importMusicXML;
+
+        window.importMusicXML = function(xmlText, editor) {
+            const result = origImport(xmlText, editor);
+            if (!xmlText || !editor) return result;
+
+            try {
+                const match = xmlText.match(/<miscellaneous-field name="amadeus-daw-fx">([^<]+)<\/miscellaneous-field>/);
+                if (match && match[1]) {
+				
+				const oldToNewMap = {};
+                    const parsed = JSON.parse(decodeURIComponent(match[1]));
+                    const currentTrackKeys = Object.keys(editor.tracks);
+
+                    (parsed.tracksMeta || []).forEach((meta, idx) => {
+						if (meta.id && currentTrackKeys[idx]) oldToNewMap[meta.id] = currentTrackKeys[idx];
+                        const targetKey = currentTrackKeys[idx];
+                        if (!targetKey) return;
+
+                        editor.instrumentTypes[targetKey] = {
+                            ...editor.instrumentTypes[targetKey],
+                            name: meta.name || editor.instrumentTypes[targetKey]?.name,
+                            color: meta.color ?? editor.instrumentTypes[targetKey]?.color,
+                            volume: meta.volume ?? 100,
+                            muted: !!meta.muted,
+                            timbre: meta.timbre || 'piano',
+                            drumGridDiv: meta.drumGridDiv || 8,
+                            samplerSourceId: meta.samplerSourceId || undefined,
+                            samplerRootMidi: meta.samplerRootMidi || 60,
+                            fx: meta.fx || undefined,
+                            drumParams: meta.drumParams || undefined
+                        };
+
+                        if (editor.instrumentEngine) {
+                            editor.instrumentEngine.ensureTrackMeta(targetKey);
+                            editor.instrumentEngine.applyTrackFxSettings(targetKey);
+                        }
+                    });
+					
+					if (parsed.audioMeta && editor.audioSampleManager) {
+						editor.audioSampleManager.restoreFromProjectMeta(parsed.audioMeta, oldToNewMap);
+					}				
+                    editor.renderInitialInstruments();
+                    editor.renderNotes();
+                }
+            } catch (err) {
+                console.warn('[MusicXML FX] Ошибка чтения метаданных эффектов:', err);
+            }		
+            return result;
+        };
+    }
+})();
 
 document.addEventListener('DOMContentLoaded', () => {
     window.editor = new PianoRoll();
