@@ -1,8 +1,9 @@
 class TeacherService {
     constructor() {
-        this.gasUrl = 'https://script.google.com/macros/s/AKfycbxQjyL6FCnnJzy0Ma3NC2FMAU3x4P7JKkeGUxv2UdLoID9lOFNruWAz_DYE1zg3hWkM/exec';
+        this.gasUrl = 'https://script.google.com/macros/s/AKfycbxYYVmJbKbEw6V0wNmXFLwzb_5qrKAlrpFSlJZhtovxL8GIiZIkEFxu-ZwVcnLBhr4c/exec';
         this.submissionsCache = [];
         this.activeSubmission = null;
+		this.loadedSubmissionRowIndex = null;
     }
 
     init() {
@@ -42,7 +43,7 @@ class TeacherService {
                     <button id="btn-status-complete" type="button" style="padding: 6px 14px; background: #e8f5e9; border: 2px solid #4CAF50; color: #2e7d32; border-radius: 6px; cursor: pointer; font-weight: bold; font-size: 13px; display: flex; align-items: center; gap: 6px; transition: all 0.2s;" title="Отметить как выполненное">
                         <span>✔</span> Выполнено
                     </button>
-                    <button id="btn-status-revision" type="button" style="padding: 6px 14px; background: #ffebee; border: 2px solid #f44336; color: #c62828; border-radius: 6px; cursor: pointer; font-weight: bold; font-size: 13px; display: flex; align-items: center; gap: 6px; transition: all 0.2s;" title="Отправить на доработку">
+                    <button id="btn-status-revision" type="button" style="padding: 6px 14px; background: #ffebee; border: 2px solid #f44336; color: #c62828; border-radius: 6px; cursor: pointer; font-weight: bold; font-size: 13px; display: flex; align-items: center; gap: 6px; transition: all 0.2s;" title="Сохранить правки учителя">
                         <span>✖</span> Доработать
                     </button>
                 </div>
@@ -60,7 +61,7 @@ class TeacherService {
             });
 
             document.getElementById('btn-status-revision')?.addEventListener('click', () => {
-                this.setStatus('-1');
+                this.sendRevisionWithEditedFile();
             });
         }
     }
@@ -171,6 +172,9 @@ class TeacherService {
         let xmlData = '';
         try {
             if (typeof buildMusicXMLString === 'function') {
+				if (window.audioSampleManager) {
+					await window.audioSampleManager.syncAllSamplesToGoogleDrive(this.gasUrl, 'Teacher_Samples');
+				}
                 xmlData = buildMusicXMLString(editorInstance, title);
             } else {
                 throw new Error('Функция buildMusicXMLString не найдена');
@@ -241,6 +245,11 @@ class TeacherService {
                 // Новые работы сверху
                 const rawSubmissions = data.submissions || [];
                 this.submissionsCache = [...rawSubmissions].reverse();
+				
+				if (this.activeSubmission) {
+                    const updatedActive = this.submissionsCache.find(s => s.rowIndex === this.activeSubmission.rowIndex);
+                    if (updatedActive) this.activeSubmission = updatedActive;
+                }
 
                 this.renderSubmissionsList();
             }
@@ -475,6 +484,7 @@ class TeacherService {
 
         if (uService && typeof uService.applyFileToEditor === 'function') {
             await uService.applyFileToEditor(fileId);
+			this.loadedSubmissionRowIndex = this.activeSubmission.rowIndex;
             
             const teacherModal = document.getElementById('teacherModal');
             if (teacherModal) teacherModal.style.display = 'none';
@@ -483,7 +493,107 @@ class TeacherService {
             alert('Ошибка: Модуль импорта (UserService) не найден.');
         }
     }    
-    
+    async sendRevisionWithEditedFile() {
+        if (!this.activeSubmission) {
+            alert('Сначала выберите работу ученика из списка!');
+            return;
+        }
+
+        const editorInstance = window.editor || (typeof editor !== 'undefined' ? editor : null);
+        if (!editorInstance) {
+            alert('Ошибка: Редактор нот не найден!');
+            return;
+        }
+
+        // Защита от случайного затирания файла, если учитель еще не открывал ноты этого ученика
+        if (this.loadedSubmissionRowIndex !== this.activeSubmission.rowIndex) {
+            const proceed = confirm(
+                `Ноты работы «${this.activeSubmission.taskName}» не открывались в редакторе в текущей сессии.\n` +
+                `Заменить файл ученика текущим содержимым редактора?`
+            );
+            if (!proceed) return;
+        }
+
+        // Проверяем, что в редакторе вообще есть ноты
+        const totalNotes = Object.values(editorInstance.tracks || {}).reduce((sum, arr) => sum + (arr ? arr.length : 0), 0);
+        if (totalNotes === 0) {
+            alert('В редакторе сейчас нет ни одной ноты! Сначала откройте ноты ученика и внесите правки.');
+            return;
+        }
+
+        const taskTitle = this.activeSubmission.taskName || 'Работа ученика';
+        let xmlData = '';
+        try {
+            if (typeof buildMusicXMLString === 'function') {
+				
+				if (window.audioSampleManager) {
+					await window.audioSampleManager.syncAllSamplesToGoogleDrive(this.gasUrl, this.activeSubmission.userName || 'Ученик');
+				}
+                xmlData = buildMusicXMLString(editorInstance, taskTitle);
+            } else {
+                throw new Error('Функция buildMusicXMLString не найдена');
+            }
+        } catch (e) {
+            console.error('[Teacher] Ошибка сборки MusicXML для доработки:', e);
+            alert('Не удалось сформировать файл MusicXML с правками.');
+            return;
+        }
+
+        const points = document.getElementById('review-points')?.value || '';
+        const teacherComment = document.getElementById('review-teacher-comment')?.value || '';
+        const reward = document.getElementById('review-reward-select')?.value || '';
+
+        const btnRev = document.getElementById('btn-status-revision');
+        const originalBtnHtml = btnRev ? btnRev.innerHTML : '';
+        if (btnRev) {
+            btnRev.disabled = true;
+            btnRev.innerHTML = '<span>⏳</span> Сохранение...';
+        }
+
+        try {
+            const response = await fetch(this.gasUrl, {
+                method: 'POST',
+                mode: 'cors',
+                redirect: 'follow',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify({
+                    action: 'saveTeacherRevision',
+                    rowIndex: this.activeSubmission.rowIndex,
+                    userId: this.activeSubmission.userId,
+                    userName: this.activeSubmission.userName,
+                    taskName: taskTitle,
+                    oldFileUrl: this.activeSubmission.fileUrl || '',
+                    fileContent: xmlData,
+                    points: points,
+                    teacherComment: teacherComment,
+                    reward: reward,
+                    isCompleted: '-1'
+                })
+            });
+
+            const res = await response.json();
+            if (res.success) {
+                this.activeSubmission.isCompleted = '-1';
+                if (res.fileUrl) {
+                    this.activeSubmission.fileUrl = res.fileUrl;
+                }
+                this.updateStatusButtonsUI('-1');
+                alert('Правки учителя сохранены! Старый файл удален, ссылка обновлена, работа отправлена на доработку.');
+                await this.loadSubmissions(false);
+            } else {
+                alert('Ошибка сохранения правок: ' + (res.message || 'Неизвестная ошибка'));
+            }
+        } catch (e) {
+            console.error('[Teacher] Сетевая ошибка при отправке на доработку:', e);
+            alert('Ошибка сети при сохранении исправленного файла.');
+        } finally {
+            if (btnRev) {
+                btnRev.disabled = false;
+                btnRev.innerHTML = originalBtnHtml;
+            }
+        }
+    }
+	
     async saveReview() {
         if (!this.activeSubmission) return;
 
