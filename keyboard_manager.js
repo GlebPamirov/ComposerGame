@@ -77,12 +77,13 @@ class KeyboardManager {
 
 			// Выбор длительностей нот с клавиатуры
 			const durMap = {
-				'Digit1': 1,     'Numpad1': 1,      // 1 - целая (1/1)
-				'Digit2': 0.5,   'Numpad2': 0.5,    // 2 - половина (1/2)
-				'Digit4': 0.25,  'Numpad4': 0.25,   // 4 - четверть (1/4)
-				'Digit8': 0.125, 'Numpad8': 0.125,  // 8 - восьмая (1/8)
-				'Digit6': 0.0625,'Numpad6': 0.0625  // 6 - шестнадцатая (1/16)
-			};
+                'Digit1': 1,       'Numpad1': 1,       // 1 - целая (1/1)
+                'Digit2': 0.5,     'Numpad2': 0.5,     // 2 - половина (1/2)
+                'Digit4': 0.25,    'Numpad4': 0.25,    // 4 - четверть (1/4)
+                'Digit8': 0.125,   'Numpad8': 0.125,   // 8 - восьмая (1/8)
+                'Digit6': 0.0625,  'Numpad6': 0.0625,  // 6 - шестнадцатая (1/16)
+                'Digit3': 0.03125, 'Numpad3': 0.03125  // 3 - тридцатьвторая (1/32)
+            };
 
 			if (durMap[e.code] !== undefined) {
 				e.preventDefault();
@@ -120,7 +121,7 @@ class KeyboardManager {
 
     // 2. Управление транспортом (стрелочки)
     moveTransport(direction) {
-        const snapSlots = this.pianoRoll.getSnapStepSlots ? this.pianoRoll.getSnapStepSlots() : 4;
+        const snapSlots = this.pianoRoll.getSnapStepSlots ? this.pianoRoll.getSnapStepSlots() : 8;
         let newStep = this.pianoRoll.currentStep + (direction * snapSlots);
         
         if (newStep < 0) newStep = 0;
@@ -130,15 +131,22 @@ class KeyboardManager {
         
         // Синхронизация с Tone.js, если плейхед стоит
         if (typeof Tone !== 'undefined' && Tone.Transport) {
-            const secondsPerStep = Tone.Transport.toSeconds("16n");
+            const secondsPerStep = Tone.Transport.toSeconds("32n");
             Tone.Transport.seconds = newStep * secondsPerStep;
         }
 
         this.pianoRoll.updatePlayhead(newStep * this.pianoRoll.config.cellW);
     }
 
-    // 3. Удаление выделенных нот (Delete)
+    // 3. Удаление выделенных нот или аудиофрагмента (Delete / Backspace)
     deleteSelected() {
+        // Если выделен аудиофрагмент на дорожке Audio — удаляем его
+        const sampleMgr = this.pianoRoll.audioSampleManager || window.audioSampleManager;
+        if (sampleMgr && sampleMgr.selectedClip) {
+            sampleMgr.deleteClip(sampleMgr.selectedClip);
+            return;
+        }
+
         if (!this.pianoRoll.selectedNotes || this.pianoRoll.selectedNotes.size === 0) return;
 
         this.pianoRoll.saveState();
@@ -154,14 +162,14 @@ class KeyboardManager {
         if (!this.pianoRoll.selectedNotes || this.pianoRoll.selectedNotes.size === 0) return;
 
         const selected = Array.from(this.pianoRoll.selectedNotes);
-        // Находим самую левую точку выделенного фрагмента для сохранения относительно нее
         const minStart = Math.min(...selected.map(n => n.start));
 
         this.clipboard = selected.map(note => ({
             pitch: note.pitch,
             duration: note.duration,
             dotted: note.dotted || false,
-            relativeStart: note.start - minStart // Относительный сдвиг
+            velocity: (note.velocity !== undefined) ? note.velocity : 100,
+            relativeStart: note.start - minStart
         }));
     }
 
@@ -170,10 +178,8 @@ class KeyboardManager {
         if (this.clipboard.length === 0) return;
 
         this.pianoRoll.saveState();
-        
         const targetStart = this.pianoRoll.currentStep;
         const currentTrack = this.pianoRoll.tracks[this.pianoRoll.activeTrack];
-        
         this.pianoRoll.selectedNotes.clear();
 
         this.clipboard.forEach(item => {
@@ -181,10 +187,14 @@ class KeyboardManager {
                 pitch: item.pitch,
                 start: targetStart + item.relativeStart,
                 duration: item.duration,
-                dotted: item.dotted
+                dotted: item.dotted,
+                velocity: (item.velocity !== undefined) ? item.velocity : 100
             };
             currentTrack.push(newNote);
             this.pianoRoll.selectedNotes.add(newNote);
+            if (typeof this.pianoRoll.autoAddNoteToNearbyGroup === 'function') {
+                this.pianoRoll.autoAddNoteToNearbyGroup(newNote);
+            }
         });
 
         this.pianoRoll.renderNotes();
@@ -207,15 +217,18 @@ class KeyboardManager {
             const offset = note.start - minStart;
             const newNote = {
                 pitch: note.pitch,
-                start: maxEnd + offset, // Вставка строго встык справа
+                start: maxEnd + offset,
                 duration: note.duration,
-                dotted: note.dotted || false
+                dotted: note.dotted || false,
+                velocity: (note.velocity !== undefined) ? note.velocity : 100
             };
             currentTrack.push(newNote);
             newSelection.add(newNote);
+            if (typeof this.pianoRoll.autoAddNoteToNearbyGroup === 'function') {
+                this.pianoRoll.autoAddNoteToNearbyGroup(newNote);
+            }
         });
 
-        // Переключаем выделение на свежесозданные ноты
         this.pianoRoll.selectedNotes = newSelection;
         this.pianoRoll.renderNotes();
     }
