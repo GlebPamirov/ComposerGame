@@ -37,14 +37,16 @@ function escapeXml(unsafe) {
 
 // Определение визуального типа ноты для MusicXML
 function getNoteTypeAndDot(durationInSlots) {
-    if (durationInSlots >= 16) return { type: 'whole', dot: false };
-    if (durationInSlots >= 12) return { type: 'half', dot: true };
-    if (durationInSlots >= 8)  return { type: 'half', dot: false };
-    if (durationInSlots >= 6)  return { type: 'quarter', dot: true };
-    if (durationInSlots >= 4)  return { type: 'quarter', dot: false };
-    if (durationInSlots >= 3)  return { type: 'eighth', dot: true };
-    if (durationInSlots >= 2)  return { type: 'eighth', dot: false };
-    return { type: '16th', dot: false };
+    if (durationInSlots >= 32) return { type: 'whole', dot: false };
+    if (durationInSlots >= 24) return { type: 'half', dot: true };
+    if (durationInSlots >= 16) return { type: 'half', dot: false };
+    if (durationInSlots >= 12) return { type: 'quarter', dot: true };
+    if (durationInSlots >= 8)  return { type: 'quarter', dot: false };
+    if (durationInSlots >= 6)  return { type: 'eighth', dot: true };
+    if (durationInSlots >= 4)  return { type: 'eighth', dot: false };
+    if (durationInSlots >= 3)  return { type: '16th', dot: true };
+    if (durationInSlots >= 2)  return { type: '16th', dot: false };
+    return { type: '32nd', dot: false };
 }
 
 /**
@@ -72,7 +74,7 @@ function buildMusicXMLString(editor, customTitle) {
 
     // 24 divisions на четверть -> 1 слот (1/16 нота) = 6 divisions
     const divisions = 24; 
-    const slotsPerBeat = 16 / beatType;
+    const slotsPerBeat = 32 / beatType;
     const slotsPerMeasure = Math.round(beats * slotsPerBeat);
 
     const trackIds = (typeof editor.getOrderedTracks === 'function') 
@@ -179,7 +181,7 @@ function buildMusicXMLString(editor, customTitle) {
                 startTimes.forEach((t) => {
                     if (t > measureCursor) {
                         const gapSlots = t - measureCursor;
-                        const gapDivs = gapSlots * 6;
+                        const gapDivs = gapSlots * 3;
                         xml += `      <note>\n`;
                         xml += `        <rest/>\n`;
                         xml += `        <duration>${gapDivs}</duration>\n`;
@@ -188,7 +190,7 @@ function buildMusicXMLString(editor, customTitle) {
                     } else if (t < measureCursor) {
                         // Возврат каретки времени для полифонии
                         const backSlots = measureCursor - t;
-                        const backDivs = backSlots * 6;
+                        const backDivs = backSlots * 3;
                         xml += `      <backup>\n`;
                         xml += `        <duration>${backDivs}</duration>\n`;
                         xml += `      </backup>\n`;
@@ -202,7 +204,7 @@ function buildMusicXMLString(editor, customTitle) {
 
                     notesAtT.forEach((n, idx) => {
                         const isChord = (idx > 0);
-                        const durDivs = n.duration * 6;
+                        const durDivs = n.duration * 3;
                         if (n.duration > maxDurationAtT) maxDurationAtT = n.duration;
                         if (t + n.duration > maxTimeInMeasure) maxTimeInMeasure = t + n.duration;
 
@@ -253,7 +255,7 @@ function buildMusicXMLString(editor, customTitle) {
                 // Выравнивание каретки до самого дальнего момента звучания нот в такте
                 if (measureCursor < maxTimeInMeasure) {
                     const fwdSlots = maxTimeInMeasure - measureCursor;
-                    const fwdDivs = fwdSlots * 6;
+                    const fwdDivs = fwdSlots * 3;
                     xml += `      <forward>\n`;
                     xml += `        <duration>${fwdDivs}</duration>\n`;
                     xml += `      </forward>\n`;
@@ -263,7 +265,7 @@ function buildMusicXMLString(editor, customTitle) {
                 // Пауза до конца такта, если ни одна нота не звучит в конце такта
                 if (measureCursor < mEnd) {
                     const remSlots = mEnd - measureCursor;
-                    const remDivs = remSlots * 6;
+                    const remDivs = remSlots * 3;
                     xml += `      <note>\n`;
                     xml += `        <rest/>\n`;
                     xml += `        <duration>${remDivs}</duration>\n`;
@@ -355,7 +357,7 @@ function importMusicXML(xmlString, editor) {
         if (hasOption) timeSigSelect.value = targetVal;
     }
 
-    const slotsPerBeat = 16 / beatType;
+    const slotsPerBeat = 32 / beatType;
     const slotsPerMeasure = Math.round(beats * slotsPerBeat);
 
     // 4. Парсинг партий
@@ -459,8 +461,8 @@ function importMusicXML(xmlString, editor) {
                             }
 
                             // Точный расчёт позиций слотов с поддержкой произвольных длительностей
-                            const startSlotFloat = measureStartSlot + (noteStartDivs / divisions) * 4;
-                            const endSlotFloat = measureStartSlot + ((noteStartDivs + noteDivs) / divisions) * 4;
+                            const startSlotFloat = measureStartSlot + (noteStartDivs / divisions) * 8;
+                            const endSlotFloat = measureStartSlot + ((noteStartDivs + noteDivs) / divisions) * 8;
 
                             const startSlot = Math.round(startSlotFloat);
                             const endSlot = Math.round(endSlotFloat);
@@ -587,7 +589,11 @@ function getFormattedMusicTitle(editor, fallbackTitle) {
     if (rawTitle.startsWith(`${userName} - `)) {
         return rawTitle;
     }
-
+	// Если сохраняет Учитель (id = 1), не приписываем логин учителя поверх названия работы ученика или урока
+    if (typeof userService !== 'undefined' && userService?.currentUser && String(userService.currentUser.id) === '1') {
+        return rawTitle;
+    }
+	
     return `${userName} - ${rawTitle}`;
 }
 
@@ -610,7 +616,7 @@ async function exportAudioMP3(editor) {
     const timeSigVal = document.getElementById('select-time-sig')?.value || '4/4';
     const beatType = parseInt(timeSigVal.split('/')[1], 10) || 4;
 
-    const secondsPerSlot = (60 / bpm) / (16 / beatType);
+    const secondsPerSlot = (60 / bpm) / (32 / beatType);
 
     let maxEndSlot = 0;
     Object.keys(editor.tracks).forEach(trackKey => {
@@ -620,13 +626,22 @@ async function exportAudioMP3(editor) {
             if (endSlot > maxEndSlot) maxEndSlot = endSlot;
         });
     });
+	
+	if (window.audioSampleManager) {
+        Object.values(window.audioSampleManager.clipsByTrack).forEach(arr => {
+            (arr || []).forEach(c => {
+                const endS = Math.ceil(window.audioSampleManager.getClipBounds(c).visibleEnd);
+                if (endS > maxEndSlot) maxEndSlot = endS;
+            });
+        });
+    }
 
     if (maxEndSlot === 0) {
         alert('Проект пуст! Добавьте ноты перед экспортом.');
         return;
     }
 
-    const renderDuration = (maxEndSlot * secondsPerSlot) + 2.0;
+    const renderDuration = (maxEndSlot * secondsPerSlot) + 2.5;
 
     // --- 2. Создание всплывающего окна экспорта ---
     let modalOverlay = document.getElementById('mp3-export-modal');
@@ -668,41 +683,45 @@ async function exportAudioMP3(editor) {
     try {
         await new Promise(res => setTimeout(res, 100));
 
-        // 3. Offline-рендеринг
-        const buffer = await Tone.Offline(async ({ transport }) => {
-            const offlineReverb = new Tone.Reverb({ decay: 1.5, wet: 0.3 }).toDestination();
-            
-            const offlineSynth = new Tone.Sampler({
-                urls: {
-                    A1: "A1.mp3", C3: "C3.mp3", C4: "C4.mp3",
-                    A4: "A4.mp3", C5: "C5.mp3", C6: "C6.mp3", A6: "A6.mp3"
-                },
-                baseUrl: "https://tonejs.github.io/audio/salamander/"
-            }).connect(offlineReverb);
+        // 3. Offline-рендеринг (все инструменты, ударные, контроллеры пэдов и цепочки эффектов)
+        let buffer;
+        if (editor.instrumentEngine && typeof editor.instrumentEngine.renderProjectOffline === 'function') {
+            buffer = await editor.instrumentEngine.renderProjectOffline(secondsPerSlot, bpm, renderDuration);
+        } else {
+            // Запасной фоллбэк, если модуль инструментов не загружен
+            buffer = await Tone.Offline(async ({ transport }) => {
+                const offlineReverb = new Tone.Reverb({ decay: 1.5, wet: 0.3 }).toDestination();
+                const offlineSynth = new Tone.Sampler({
+                    urls: {
+                        A1: "A1.mp3", C3: "C3.mp3", C4: "C4.mp3",
+                        A4: "A4.mp3", C5: "C5.mp3", C6: "C6.mp3", A6: "A6.mp3"
+                    },
+                    baseUrl: "https://tonejs.github.io/audio/salamander/"
+                }).connect(offlineReverb);
 
-            await Tone.loaded();
+                await Tone.loaded();
 
-            Object.keys(editor.tracks).forEach(trackKey => {
-                const trackInst = editor.instrumentTypes[trackKey];
-                if (trackInst && trackInst.muted) return;
-                if (trackKey === 'harmony' && editor.harmonyManager && editor.harmonyManager.isMuted) return;
+                Object.keys(editor.tracks).forEach(trackKey => {
+                    const trackInst = editor.instrumentTypes[trackKey];
+                    if (trackInst && trackInst.muted) return;
+                    if (trackKey === 'harmony' && editor.harmonyManager && editor.harmonyManager.isMuted) return;
 
-                const trackVolumeFactor = trackInst ? (trackInst.volume ?? 100) / 100 : 1.0;
-                const notes = editor.tracks[trackKey] || [];
+                    const trackVolumeFactor = trackInst ? (trackInst.volume ?? 100) / 100 : 1.0;
+                    const notes = editor.tracks[trackKey] || [];
 
-                notes.forEach(note => {
-                    const startTime = note.start * secondsPerSlot;
-                    const durationTime = note.duration * secondsPerSlot;
-                    const freq = Tone.Frequency(note.pitch, "midi").toNote();
-                    const finalVel = ((note.velocity || 100) / 127) * trackVolumeFactor;
-
-                    offlineSynth.triggerAttackRelease(freq, durationTime, startTime, finalVel);
+                    notes.forEach(note => {
+                        const startTime = note.start * secondsPerSlot;
+                        const durationTime = note.duration * secondsPerSlot;
+                        const freq = Tone.Frequency(note.pitch, "midi").toNote();
+                        const finalVel = ((note.velocity ?? 100) / 127) * trackVolumeFactor;
+                        offlineSynth.triggerAttackRelease(freq, durationTime, startTime, Math.min(1, finalVel));
+                    });
                 });
-            });
 
-            transport.bpm.value = bpm;
-            transport.start(0);
-        }, renderDuration);
+                transport.bpm.value = bpm;
+                transport.start(0);
+            }, renderDuration);
+        }
 
         updateProgress(60, 'Кодирование в MP3...', 'Сжатие аудиопотока...');
         await new Promise(res => setTimeout(res, 80));
@@ -1209,8 +1228,8 @@ function importMIDI(arrayBuffer, editor) {
     const timeSigVal = document.getElementById('select-time-sig')?.value || '4/4';
     const beatType = parseInt(timeSigVal.split('/')[1], 10) || 4;
 
-    // 1 четвертная нота = (16 / beatType) слотов сетки Piano Roll (4 слота при 4/4)
-    const slotsPerQuarter = 16 / beatType;
+    // 1 четвертная нота = (16 / beatType) слотов сетки Piano Roll (4 слота при 4/4) + теперь поддерживатеся 1/32
+    const slotsPerQuarter = 32 / beatType;
 
     // Сохранение состояния для возможности отмены (Undo)
     if (typeof editor.saveState === 'function') {
@@ -1312,3 +1331,7 @@ function importMIDI(arrayBuffer, editor) {
     if (typeof editor.renderNotes === 'function') editor.renderNotes();
     if (typeof editor.scrollToFirstOctave === 'function') editor.scrollToFirstOctave();
 }
+
+
+window.buildMusicXMLString = buildMusicXMLString; 
+window.importMusicXML = importMusicXML;
