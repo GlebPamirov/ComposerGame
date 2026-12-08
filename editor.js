@@ -86,6 +86,11 @@ class PianoRoll {
             this.audioSampleManager = new AudioSampleManager(this, this.instrumentEngine);
             window.audioSampleManager = this.audioSampleManager;
         }
+		
+		if (typeof SynthPluginManager !== 'undefined' && this.instrumentEngine) {
+            this.synthPlugin = new SynthPluginManager(this, this.instrumentEngine);
+            window.synthPlugin = this.synthPlugin;
+        }
 
         this.renderInitialInstruments();
 
@@ -524,6 +529,7 @@ class PianoRoll {
         if (!this.instrumentTypes[id]) {
             this.instrumentTypes[id] = { name, color };
         }
+		
         const inst = this.instrumentEngine
             ? this.instrumentEngine.ensureTrackMeta(id)
             : this.instrumentTypes[id];
@@ -531,6 +537,7 @@ class PianoRoll {
         if (inst.volume === undefined) inst.volume = 100;
         if (inst.muted === undefined) inst.muted = false;
         if (!inst.timbre) inst.timbre = 'piano';
+
 
         const item = document.createElement('div');
         item.className = `inst-item ${inst.muted ? 'muted-track' : ''}`;
@@ -543,7 +550,7 @@ class PianoRoll {
             ? this.instrumentEngine.getTimbreShortLabel(inst.timbre)
             : '🎹 Пианино';
         const isDrum = this.instrumentEngine ? this.instrumentEngine.isDrumTrack(id) : false;
-
+		
         item.innerHTML = `
             <div class="inst-row-top">
                 <span class="inst-drag-handle" title="Перетащите для изменения порядка">⋮⋮</span>
@@ -3003,6 +3010,9 @@ class PianoRoll {
         if (this.instrumentEngine && this.instrumentEngine.isDrumTrack(trackId)) {
             menu.appendChild(createItem('Окно драм-машины', '🥁', () => this.drumMachine?.openForTrack(trackId)));
         }
+		if (this.instrumentTypes[trackId]?.timbre === 'synth') {
+            menu.appendChild(createItem('Окно синтезатора', '🌈', () => this.synthPlugin?.openForTrack(trackId)));
+        }
 
         menu.appendChild(createItem('VST-плагин', '🔌', () => {}, true, 'Скоро'));
         menu.appendChild(createItem('MIDI клавиатура', '⌨️', () => {}, true, 'Скоро'));
@@ -3294,7 +3304,10 @@ class PianoRoll {
                         samplerSourceId: inst.samplerSourceId || null,
                         samplerRootMidi: inst.samplerRootMidi || 60,
                         fx: inst.fx || null,
-                        drumParams: inst.drumParams || null
+                        drumParams: inst.drumParams || null,
+						synthPresetId: inst.synthPresetId || null,
+                        synthParams: inst.synthParams || null,
+						synthPresetName: inst.synthPresetName || null
                     };
                 });
 
@@ -3351,7 +3364,9 @@ class PianoRoll {
                             samplerSourceId: meta.samplerSourceId || undefined,
                             samplerRootMidi: meta.samplerRootMidi || 60,
                             fx: meta.fx || undefined,
-                            drumParams: meta.drumParams || undefined
+                            drumParams: meta.drumParams || undefined,
+							synthPresetId: meta.synthPresetId || undefined,
+                            synthParams: meta.synthParams || undefined
                         };
 
                         if (editor.instrumentEngine) {
