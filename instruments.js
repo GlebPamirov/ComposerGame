@@ -253,7 +253,8 @@ class InstrumentEngine {
                 chain[key] = null;
             }
         });
-
+		
+		if (window.synthPlugin) window.synthPlugin.disposeTrackRuntime(trackId);
         this.trackAudioNodes.delete(trackId);
     }
 
@@ -343,6 +344,7 @@ class InstrumentEngine {
     getTimbreShortLabel(timbreId) {
         if (DRUM_KITS_DEFINITION[timbreId]) return '🥁 Drums';
         if (timbreId === 'audio') return '🌊 Audio';
+		if (timbreId === 'synth') return '🌈 Synth';
         if (timbreId === 'sampler') return '🎛 Sampler';
         return '🎹 Piano';
     }
@@ -428,7 +430,7 @@ class InstrumentEngine {
         if (!chainObj || !chainObj.input) return;
         const inst = this.ensureTrackMeta(trackId);
         const isDrum = this.isDrumTrack(trackId);
-        const isPiano = (!isDrum && inst.timbre !== 'audio' && inst.timbre !== 'sampler');
+        const isPiano = (!isDrum && inst.timbre !== 'audio' && inst.timbre !== 'sampler' && inst.timbre !== 'synth');
 
         if (isPiano) {
             // Для Piano освобождаем пул барабанных синтов (если был) и создаем сэмплер рояля
@@ -789,6 +791,11 @@ class InstrumentEngine {
             chain.input.gain.setValueAtTime(targetGain, safeTime);
             chain.pianoSampler.triggerAttackRelease(noteName, durationSec || 0.25, safeTime, Math.min(1, clampedVel));
         }
+		
+		if (instMeta?.timbre === 'synth' && window.synthPlugin) {
+            window.synthPlugin.triggerTrackNote(trackId, midiPitch, durationSec, time, normalizedVelocity);
+            return;
+        }
     }
 
     triggerDrumPadByMidi(trackId, midiPitch, time, velocity = 0.85, chain = null) {
@@ -941,6 +948,10 @@ class InstrumentEngine {
                 <span>🥁 Drums (Драм-машина)</span>
                 ${curCat === 'drums' ? '<span>✔</span>' : ''}
             </div>
+			<div class="inst-popup-option ${curCat === 'synth' ? 'active' : ''}" data-category="synth">
+                <span>🌈 Synth Lab (Синтезатор звука)</span>
+                ${curCat === 'synth' ? '<span>✔</span>' : ''}
+            </div>
             <div class="inst-popup-option ${curCat === 'audio' ? 'active' : ''}" data-category="audio">
                 <span>🌊 Audio (Аудиофайл MP3/WAV)</span>
                 ${curCat === 'audio' ? '<span>✔</span>' : ''}
@@ -952,6 +963,10 @@ class InstrumentEngine {
             ${isDrum ? `
                 <div class="inst-popup-divider"></div>
                 <button type="button" class="inst-popup-drum-btn" id="popup-open-drum-seq">🥁 Открыть секвенсор ударных</button>
+            ` : ''}
+			${curCat === 'synth' ? `
+                <div class="inst-popup-divider"></div>
+                <button type="button" class="inst-popup-drum-btn" id="popup-open-synth-lab">🌊 Открыть окно синтезатора</button>
             ` : ''}
             ${(curCat === 'audio' || curCat === 'sampler') ? `
                 <div class="inst-popup-divider"></div>
@@ -981,6 +996,9 @@ class InstrumentEngine {
                     inst.lastDrumKit = targetDrumKit;
                     this.setTrackTimbre(trackId, targetDrumKit);
                     window.drumMachine?.openForTrack(trackId);
+				} else if (category === 'synth') {
+                    this.setTrackTimbre(trackId, 'synth');
+                    window.synthPlugin?.openForTrack(trackId);
                 } else if (category === 'audio') {
                     this.setTrackTimbre(trackId, 'audio');
                     // Автоматически открываем проводник для загрузки MP3/WAV
@@ -998,6 +1016,12 @@ class InstrumentEngine {
             e.stopPropagation();
             this.closeActivePopup();
             window.drumMachine?.openForTrack(trackId);
+        });
+		
+		popup.querySelector('#popup-open-synth-lab')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.closeActivePopup();
+            window.synthPlugin?.openForTrack(trackId);
         });
 
         popup.querySelector('#popup-load-audio-file')?.addEventListener('click', (e) => {
@@ -1265,7 +1289,7 @@ class InstrumentEngine {
                 }
 
                 let trackSampler = null;
-                if (!this.isDrumTrack(trackId) && inst.timbre !== 'audio' && inst.timbre !== 'sampler') {
+                if (!this.isDrumTrack(trackId) && inst.timbre !== 'audio' && inst.timbre !== 'sampler' && inst.timbre !== 'synth') {
                     if (this.pianoBuffersReady && Object.keys(this.pianoBuffers).length > 0) {
                         // Используем уже декодированные в ОЗУ буферы рояля (работает и оффлайн без повторного скачивания!)
                         trackSampler = new Tone.Sampler().connect(chain.input);
@@ -1357,6 +1381,12 @@ class InstrumentEngine {
                             bufSrc.stop(startSec + durSec + 0.09);
                         });
                     }
+                    return;
+                }
+				
+				// В) Рендер дорожки SYNTH LAB (авторский субтрактивный синтезатор + все эффекты дорожки)
+                if (inst.timbre === 'synth' && window.synthPlugin) {
+                    window.synthPlugin.scheduleOfflineTrack(rawOfflineCtx, inst, notes, secondsPerSlot, chain.input);
                     return;
                 }
 
