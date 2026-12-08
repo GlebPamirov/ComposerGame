@@ -1,19 +1,53 @@
 class TeacherService {
     constructor() {
         this.gasUrl = 'https://script.google.com/macros/s/AKfycbxYYVmJbKbEw6V0wNmXFLwzb_5qrKAlrpFSlJZhtovxL8GIiZIkEFxu-ZwVcnLBhr4c/exec';
-        this.submissionsCache = [];
+        this.submissionsCache = this._readCachedSubmissions();
         this.activeSubmission = null;
-		this.loadedSubmissionRowIndex = null;
+        this.loadedSubmissionRowIndex = null;
     }
 
     init() {
         this.bindEvents();
         this.ensureStudentHistoryModal();
-        // Фоновая предзагрузка работ учеников при старте
-        this.preloadSubmissions();
+        // Фоновая предзагрузка всех работ школы запускается ТОЛЬКО если авторизован Учитель (экономия ОЗУ и трафика у учеников!)
+        if (this.isTeacherLoggedIn()) {
+            this.preloadSubmissions();
+        }
+    }
+
+    isTeacherLoggedIn() {
+        const uService = window.userService || (typeof userService !== 'undefined' ? userService : null);
+        if (uService && uService.currentUser) {
+            return String(uService.currentUser.id) === '1';
+        }
+        try {
+            const saved = JSON.parse(localStorage.getItem('app_user'));
+            return saved && String(saved.id) === '1';
+        } catch (e) {
+            return false;
+        }
+    }
+
+    _readCachedSubmissions() {
+        try {
+            if (!this.isTeacherLoggedIn()) return [];
+            const raw = localStorage.getItem('daw_teacher_submissions_cache');
+            return raw ? JSON.parse(raw) : [];
+        } catch (e) {
+            return [];
+        }
+    }
+
+    _writeCachedSubmissions(list) {
+        try {
+            if (this.isTeacherLoggedIn()) {
+                localStorage.setItem('daw_teacher_submissions_cache', JSON.stringify(list || []));
+            }
+        } catch (e) {}
     }
 
     preloadSubmissions() {
+        if (!navigator.onLine || !this.isTeacherLoggedIn()) return;
         this.loadSubmissions(true);
     }
 
@@ -43,7 +77,7 @@ class TeacherService {
                     <button id="btn-status-complete" type="button" style="padding: 6px 14px; background: #e8f5e9; border: 2px solid #4CAF50; color: #2e7d32; border-radius: 6px; cursor: pointer; font-weight: bold; font-size: 13px; display: flex; align-items: center; gap: 6px; transition: all 0.2s;" title="Отметить как выполненное">
                         <span>✔</span> Выполнено
                     </button>
-                    <button id="btn-status-revision" type="button" style="padding: 6px 14px; background: #ffebee; border: 2px solid #f44336; color: #c62828; border-radius: 6px; cursor: pointer; font-weight: bold; font-size: 13px; display: flex; align-items: center; gap: 6px; transition: all 0.2s;" title="Сохранить правки учителя">
+                    <button id="btn-status-revision" type="button" style="padding: 6px 14px; background: #ffebee; border: 2px solid #f44336; color: #c62828; border-radius: 6px; cursor: pointer; font-weight: bold; font-size: 13px; display: flex; align-items: center; gap: 6px; transition: all 0.2s;" title="Сохранить правки из редактора в файл ученика и отправить на доработку">
                         <span>✖</span> Доработать
                     </button>
                 </div>
@@ -134,17 +168,42 @@ class TeacherService {
         const modal = document.getElementById('teacherModal');
         if (modal) modal.style.display = 'flex';
 
-        // Отображаем данные из кэша
+        if (this.submissionsCache.length === 0) {
+            this.submissionsCache = this._readCachedSubmissions();
+        }
+
+        // Мгновенно отображаем данные из кэша
         if (this.submissionsCache.length > 0) {
             this.renderSubmissionsList();
         }
 
-        // Обновляем данные с сервера
-        await this.loadSubmissions(false);
+        // Обновляем данные с сервера при наличии интернета
+        if (navigator.onLine) {
+            await this.loadSubmissions(false);
+        }
+    }
+
+    _countEditorContent(editorInstance) {
+        const totalNotes = Object.values(editorInstance.tracks || {}).reduce(
+            (sum, arr) => sum + (arr ? arr.length : 0),
+            0
+        );
+        const totalClips = window.audioSampleManager
+            ? Object.values(window.audioSampleManager.clipsByTrack || {}).reduce(
+                (sum, arr) => sum + (arr ? arr.length : 0),
+                0
+            )
+            : 0;
+        return { totalNotes, totalClips, hasAnyContent: (totalNotes + totalClips) > 0 };
     }
 
     // 1. Создание нового задания для всех
     async saveNewTask() {
+        if (!navigator.onLine) {
+            alert('Для публикации общего задания на Google Диск требуется подключение к интернету.');
+            return;
+        }
+
         const titleInput = document.getElementById('teacher-task-title');
         const descInput = document.getElementById('teacher-task-description');
         const activeInput = document.getElementById('teacher-task-active');
@@ -164,6 +223,12 @@ class TeacherService {
             return console.error('[Teacher] Редактор не найден');
         }
 
+        const contentStats = this._countEditorContent(editorInstance);
+        if (!contentStats.hasAnyContent) {
+            alert('Добавьте ноты или аудиофайл в редактор перед публикацией задания.');
+            return;
+        }
+
         const mainTitleInput = document.getElementById('track-title-input');
         if (mainTitleInput) {
             mainTitleInput.value = title;
@@ -171,11 +236,17 @@ class TeacherService {
 
         let xmlData = '';
         try {
-            if (typeof buildMusicXMLString === 'function') {
-				if (window.audioSampleManager) {
-					await window.audioSampleManager.syncAllSamplesToGoogleDrive(this.gasUrl, 'Teacher_Samples');
-				}
-                xmlData = buildMusicXMLString(editorInstance, title);
+            if (window.audioSampleManager) {
+                await window.audioSampleManager.syncAllSamplesToGoogleDrive(this.gasUrl, 'Teacher_Samples');
+            }
+
+            // ВАЖНО: Вызываем глобальную обертку window.buildMusicXMLString, чтобы сохранить эффекты, тембры и сэмплы!
+            const builderFn = (typeof window.buildMusicXMLString === 'function')
+                ? window.buildMusicXMLString
+                : (typeof buildMusicXMLString === 'function' ? buildMusicXMLString : null);
+
+            if (builderFn) {
+                xmlData = builderFn(editorInstance, title);
             } else {
                 throw new Error('Функция buildMusicXMLString не найдена');
             }
@@ -184,7 +255,7 @@ class TeacherService {
         }
 
         if (!xmlData || xmlData.trim() === '') {
-            alert('Не удалось сформировать нотный файл. Добавьте ноты в редактор перед сохранением.');
+            alert('Не удалось сформировать нотный файл.');
             return console.error('[Teacher] Ошибка генерации XML');
         }
 
@@ -208,11 +279,11 @@ class TeacherService {
             const res = await response.json();
             if (res.success) {
                 alert('Задание успешно создано и сохранено на Google Диск!');
-                
+
                 if (titleInput) titleInput.value = '';
                 if (descInput) descInput.value = '';
                 if (activeInput) activeInput.checked = true;
-                
+
                 const teacherModal = document.getElementById('teacherModal');
                 if (teacherModal) teacherModal.style.display = 'none';
             } else {
@@ -231,6 +302,15 @@ class TeacherService {
             listContainer.innerHTML = 'Загрузка...';
         }
 
+        if (!navigator.onLine) {
+            if (this.submissionsCache.length > 0) {
+                this.renderSubmissionsList();
+            } else if (listContainer && !silent) {
+                listContainer.innerHTML = '<div class="empty-msg">Оффлайн-режим: список работ недоступен</div>';
+            }
+            return;
+        }
+
         try {
             const response = await fetch(this.gasUrl, {
                 method: 'POST',
@@ -245,8 +325,9 @@ class TeacherService {
                 // Новые работы сверху
                 const rawSubmissions = data.submissions || [];
                 this.submissionsCache = [...rawSubmissions].reverse();
-				
-				if (this.activeSubmission) {
+                this._writeCachedSubmissions(this.submissionsCache);
+
+                if (this.activeSubmission) {
                     const updatedActive = this.submissionsCache.find(s => s.rowIndex === this.activeSubmission.rowIndex);
                     if (updatedActive) this.activeSubmission = updatedActive;
                 }
@@ -265,34 +346,29 @@ class TeacherService {
         const listContainer = document.getElementById('teacher-students-list');
         if (!listContainer) return;
 
-        // Фильтрация: отображаем работ, где еще не выставлен статус выполнения и баллы
+        // Фильтрация: отображаем работы, где еще не выставлен статус выполнения (1 или -1)
         const unreviewedSubmissions = this.submissionsCache.filter(sub => {
-			const comp = String(sub.isCompleted).trim();
-			// Считаем работу проверенной только если явным образом установлен статус 1 (выполнено) или -1 (на доработку)
-			return comp !== '1' && comp !== '-1';
-		});
+            const comp = String(sub.isCompleted).trim();
+            return comp !== '1' && comp !== '-1';
+        });
 
         // Уникальный список имен учеников для фильтра
         const uniqueStudents = [...new Set(this.submissionsCache.map(s => s.userName || 'Без имени'))].filter(Boolean);
 
         let html = `
-			<div class="teacher-student-filter-bar" style="margin-bottom:12px; background:#f4f6f8; padding:10px 12px; border-radius:8px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-				<label style="font-weight:bold; font-size:13px; color:#333;">Выбор ученика:</label>
-				<select id="teacher-student-select" style="padding:6px 10px; border-radius:6px; border:1px solid #ccc; flex-grow:1; max-width:200px; font-size:13px;">
-					<option value="">-- Выберите ученика --</option>
-					${uniqueStudents.map(name => `<option value="${this.escapeHtml(name)}">${this.escapeHtml(name)}</option>`).join('')}
-				</select>
-				<button id="btn-show-student-history" style="padding:6px 12px; background:#2196F3; color:white; border:none; border-radius:6px; cursor:pointer; font-size:13px; font-weight:bold;">Все работы</button>
-				<button id="btn-refresh-submissions" style="padding:6px 12px; background:#4CAF50; color:white; border:none; border-radius:6px; cursor:pointer; font-size:13px; font-weight:bold;">🔄 Обновить</button>
-			</div>
-			<div style="font-weight:bold; margin-bottom:8px; color:#555; font-size:13px;">
-				Непроверенные работы (${unreviewedSubmissions.length}):
-			</div>
-		`;
-		
-		document.getElementById('btn-refresh-submissions')?.addEventListener('click', () => {
-			this.loadSubmissions(false);
-		});
+            <div class="teacher-student-filter-bar" style="margin-bottom:12px; background:#f4f6f8; padding:10px 12px; border-radius:8px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                <label style="font-weight:bold; font-size:13px; color:#333;">Выбор ученика:</label>
+                <select id="teacher-student-select" style="padding:6px 10px; border-radius:6px; border:1px solid #ccc; flex-grow:1; max-width:200px; font-size:13px;">
+                    <option value="">-- Выберите ученика --</option>
+                    ${uniqueStudents.map(name => `<option value="${this.escapeHtml(name)}">${this.escapeHtml(name)}</option>`).join('')}
+                </select>
+                <button id="btn-show-student-history" style="padding:6px 12px; background:#2196F3; color:white; border:none; border-radius:6px; cursor:pointer; font-size:13px; font-weight:bold;">Все работы</button>
+                <button id="btn-refresh-submissions" style="padding:6px 12px; background:#4CAF50; color:white; border:none; border-radius:6px; cursor:pointer; font-size:13px; font-weight:bold;">🔄 Обновить</button>
+            </div>
+            <div style="font-weight:bold; margin-bottom:8px; color:#555; font-size:13px;">
+                Непроверенные работы (${unreviewedSubmissions.length}):
+            </div>
+        `;
 
         if (unreviewedSubmissions.length === 0) {
             html += '<div class="empty-msg" style="padding:15px; color:#888; text-align:center; background:#fafafa; border-radius:6px;">Все сданные работы проверены!</div>';
@@ -313,6 +389,11 @@ class TeacherService {
 
         listContainer.innerHTML = html;
 
+        // Обработчик кнопки обновления (привязывается строго ПОСЛЕ рендера innerHTML!)
+        document.getElementById('btn-refresh-submissions')?.addEventListener('click', () => {
+            this.loadSubmissions(false);
+        });
+
         // Навешиваем событие на кнопку просмотра истории ученика
         document.getElementById('btn-show-student-history')?.addEventListener('click', () => {
             const select = document.getElementById('teacher-student-select');
@@ -324,12 +405,12 @@ class TeacherService {
             this.openStudentHistoryModal(selectedName);
         });
 
-        // Навешиваем события клика по не проверенным работам
+        // Навешиваем события клика по непроверенным работам
         listContainer.querySelectorAll('.submission-item').forEach(el => {
             el.addEventListener('click', (e) => {
                 const item = e.target.closest('.submission-item');
                 if (!item) return;
-                
+
                 const idx = item.getAttribute('data-index');
                 if (idx !== null && this.submissionsCache[idx]) {
                     listContainer.querySelectorAll('.submission-item').forEach(s => s.classList.remove('selected'));
@@ -376,13 +457,13 @@ class TeacherService {
                 const originalIdx = this.submissionsCache.indexOf(sub);
                 const comp = String(sub.isCompleted).trim();
                 let statusText = '<span style="color:#e65100; font-weight:bold;">На проверке</span>';
-                
+
                 if (comp === '1') {
                     statusText = '<span style="color:#2e7d32; font-weight:bold;">✔ Выполнено</span>';
                 } else if (comp === '-1') {
                     statusText = '<span style="color:#c62828; font-weight:bold;">✖ Доработать</span>';
                 }
-                
+
                 tableHtml += `
                     <tr style="border-bottom:1px solid #eee;">
                         <td style="padding:8px; border:1px solid #ddd; font-weight:bold; color:#2c3e50;">${this.escapeHtml(sub.taskName || 'Без названия')}</td>
@@ -405,7 +486,6 @@ class TeacherService {
 
             tableContainer.innerHTML = tableHtml;
 
-            // Навешиваем события на кнопки открытия работы в редакторе
             tableContainer.querySelectorAll('.btn-open-work-file').forEach(btn => {
                 btn.addEventListener('click', (e) => {
                     const idx = e.target.getAttribute('data-index');
@@ -424,7 +504,7 @@ class TeacherService {
     selectSubmission(sub) {
         this.activeSubmission = sub;
         console.log('[Teacher] Выбрана работа ученика:', sub);
-        
+
         const nameElem = document.getElementById('review-student-name');
         if (nameElem) nameElem.innerText = `${sub.userName || 'Ученик'} - ${sub.taskName || 'Задание'}`;
 
@@ -440,7 +520,6 @@ class TeacherService {
         const rewardElem = document.getElementById('review-reward-select');
         if (rewardElem) rewardElem.value = sub.reward || '';
 
-        // Внедряем и обновляем кнопки Выполнено / Доработать
         this.ensureStatusButtons();
         this.updateStatusButtonsUI(sub.isCompleted);
 
@@ -461,9 +540,9 @@ class TeacherService {
             return;
         }
 
-        const rawUrlOrId = this.activeSubmission.fileUrl || 
-                           this.activeSubmission.fileId || 
-                           this.activeSubmission.driveUrl || 
+        const rawUrlOrId = this.activeSubmission.fileUrl ||
+                           this.activeSubmission.fileId ||
+                           this.activeSubmission.driveUrl ||
                            this.activeSubmission.id;
 
         if (!rawUrlOrId) {
@@ -471,9 +550,9 @@ class TeacherService {
             return console.error('[Teacher] Поле файла пустое в объекте:', this.activeSubmission);
         }
 
-        let fileId = rawUrlOrId;
-        const match = rawUrlOrId.match(/\/d\/([a-zA-Z0-9_-]+)/) || 
-                      rawUrlOrId.match(/id=([a-zA-Z0-9_-]+)/);
+        let fileId = String(rawUrlOrId);
+        const match = fileId.match(/\/d\/([a-zA-Z0-9_-]+)/) ||
+                      fileId.match(/id=([a-zA-Z0-9_-]+)/);
         if (match && match[1]) {
             fileId = match[1];
         }
@@ -484,16 +563,22 @@ class TeacherService {
 
         if (uService && typeof uService.applyFileToEditor === 'function') {
             await uService.applyFileToEditor(fileId);
-			this.loadedSubmissionRowIndex = this.activeSubmission.rowIndex;
-            
+            this.loadedSubmissionRowIndex = this.activeSubmission.rowIndex;
+
             const teacherModal = document.getElementById('teacherModal');
             if (teacherModal) teacherModal.style.display = 'none';
         } else {
             console.error('[Teacher] Ошибка: userService.applyFileToEditor недоступен');
             alert('Ошибка: Модуль импорта (UserService) не найден.');
         }
-    }    
+    }
+
     async sendRevisionWithEditedFile() {
+        if (!navigator.onLine) {
+            alert('Для отправки исправленного файла ученику на Google Диск требуется подключение к интернету.');
+            return;
+        }
+
         if (!this.activeSubmission) {
             alert('Сначала выберите работу ученика из списка!');
             return;
@@ -514,34 +599,12 @@ class TeacherService {
             if (!proceed) return;
         }
 
-        // Проверяем, что в редакторе вообще есть ноты
-        const totalNotes = Object.values(editorInstance.tracks || {}).reduce((sum, arr) => sum + (arr ? arr.length : 0), 0);
-        if (totalNotes === 0) {
-            alert('В редакторе сейчас нет ни одной ноты! Сначала откройте ноты ученика и внесите правки.');
+        // Проверяем, что в редакторе есть ноты ИЛИ аудиоклипы
+        const contentStats = this._countEditorContent(editorInstance);
+        if (!contentStats.hasAnyContent) {
+            alert('В редакторе сейчас пусто! Сначала откройте работу ученика и внесите правки.');
             return;
         }
-
-        const taskTitle = this.activeSubmission.taskName || 'Работа ученика';
-        let xmlData = '';
-        try {
-            if (typeof buildMusicXMLString === 'function') {
-				
-				if (window.audioSampleManager) {
-					await window.audioSampleManager.syncAllSamplesToGoogleDrive(this.gasUrl, this.activeSubmission.userName || 'Ученик');
-				}
-                xmlData = buildMusicXMLString(editorInstance, taskTitle);
-            } else {
-                throw new Error('Функция buildMusicXMLString не найдена');
-            }
-        } catch (e) {
-            console.error('[Teacher] Ошибка сборки MusicXML для доработки:', e);
-            alert('Не удалось сформировать файл MusicXML с правками.');
-            return;
-        }
-
-        const points = document.getElementById('review-points')?.value || '';
-        const teacherComment = document.getElementById('review-teacher-comment')?.value || '';
-        const reward = document.getElementById('review-reward-select')?.value || '';
 
         const btnRev = document.getElementById('btn-status-revision');
         const originalBtnHtml = btnRev ? btnRev.innerHTML : '';
@@ -549,6 +612,40 @@ class TeacherService {
             btnRev.disabled = true;
             btnRev.innerHTML = '<span>⏳</span> Сохранение...';
         }
+
+        const taskTitle = this.activeSubmission.taskName || 'Работа ученика';
+        let xmlData = '';
+        try {
+            if (window.audioSampleManager) {
+                await window.audioSampleManager.syncAllSamplesToGoogleDrive(
+                    this.gasUrl,
+                    this.activeSubmission.userName || 'Ученик'
+                );
+            }
+
+            // ВАЖНО: Вызываем глобальный window.buildMusicXMLString, чтобы сохранить эффекты и ссылки папки Samples!
+            const builderFn = (typeof window.buildMusicXMLString === 'function')
+                ? window.buildMusicXMLString
+                : (typeof buildMusicXMLString === 'function' ? buildMusicXMLString : null);
+
+            if (builderFn) {
+                xmlData = builderFn(editorInstance, taskTitle);
+            } else {
+                throw new Error('Функция buildMusicXMLString не найдена');
+            }
+        } catch (e) {
+            console.error('[Teacher] Ошибка сборки MusicXML для доработки:', e);
+            if (btnRev) {
+                btnRev.disabled = false;
+                btnRev.innerHTML = originalBtnHtml;
+            }
+            alert('Не удалось сформировать файл MusicXML с правками.');
+            return;
+        }
+
+        const points = document.getElementById('review-points')?.value || '';
+        const teacherComment = document.getElementById('review-teacher-comment')?.value || '';
+        const reward = document.getElementById('review-reward-select')?.value || '';
 
         try {
             const response = await fetch(this.gasUrl, {
@@ -576,6 +673,13 @@ class TeacherService {
                 this.activeSubmission.isCompleted = '-1';
                 if (res.fileUrl) {
                     this.activeSubmission.fileUrl = res.fileUrl;
+                    // Сразу обновляем локальный кэш файла, чтобы при повторном открытии подтянулась свежая версия
+                    let newId = String(res.fileUrl);
+                    const m = newId.match(/\/d\/([a-zA-Z0-9_-]+)/) || newId.match(/id=([a-zA-Z0-9_-]+)/);
+                    if (m && m[1]) newId = m[1];
+                    if (window.userService && typeof window.userService.cacheXmlFileLocally === 'function') {
+                        window.userService.cacheXmlFileLocally(newId, xmlData);
+                    }
                 }
                 this.updateStatusButtonsUI('-1');
                 alert('Правки учителя сохранены! Старый файл удален, ссылка обновлена, работа отправлена на доработку.');
@@ -593,9 +697,13 @@ class TeacherService {
             }
         }
     }
-	
+
     async saveReview() {
         if (!this.activeSubmission) return;
+        if (!navigator.onLine) {
+            alert('Для сохранения оценки в таблицу требуется подключение к интернету.');
+            return;
+        }
 
         const points = document.getElementById('review-points')?.value || '';
         const teacherComment = document.getElementById('review-teacher-comment')?.value || '';
