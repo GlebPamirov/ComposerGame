@@ -8,7 +8,8 @@ const DAW_CONFIG = {
     baseNote: 12,     // C1
     numNotes: 84,     // 7 октав
     gridSize: 1024,   // Всего 1/32 слотов в сетке
-    keyWidth: 0
+    keyWidth: 0,
+    maxHistorySteps: 10 // Строгий лимит истории Undo/Redo для экономии ОЗУ
 };
 
 const INSTRUMENT_TYPES = {
@@ -39,6 +40,7 @@ class PianoRoll {
         this.groups = this.groups || [];
         this.history = [];
         this.historyIndex = -1;
+        this._lastSaveTime = 0;
 
         this.selectedNotes = new Set();
         this.isSelecting = false;
@@ -55,6 +57,11 @@ class PianoRoll {
         this.dragStartData = null;
         this.resizeSide = null;
 
+        // Индекс нот O(1) для аудио-движка и кэши WebGL-текстур (без утечек Canvas!)
+        this._stepNotesIndex = new Map();      // step -> Array<{ trackKey, note }>
+        this._labelTextureCache = new Map();   // label_fontSize -> PIXI.Texture
+        this._measureTextureCache = new Map(); // measureNum -> PIXI.Texture
+
         this.harmonyManager = new HarmonyManager(this);
 
         // Инициализация менеджеров
@@ -66,7 +73,7 @@ class PianoRoll {
         this.initApp();
         this.initAudio();
 
-        // Звуковой движок тембров/эффектов и окно драм-машины
+        // Звуковой движок тембров/эффектов, драм-машина и сэмплер аудио
         if (typeof InstrumentEngine !== 'undefined') {
             this.instrumentEngine = new InstrumentEngine(this);
             window.instrumentEngine = this.instrumentEngine;
@@ -75,19 +82,13 @@ class PianoRoll {
             this.drumMachine = new DrumMachineUI(this, this.instrumentEngine);
             window.drumMachine = this.drumMachine;
         }
-		
-		if (typeof AudioSampleManager !== 'undefined' && this.instrumentEngine) {
+        if (typeof AudioSampleManager !== 'undefined' && this.instrumentEngine) {
             this.audioSampleManager = new AudioSampleManager(this, this.instrumentEngine);
             window.audioSampleManager = this.audioSampleManager;
         }
-		
-		// Индекс нот O(1) для аудио-движка и кэш WebGL-текстур подписей нот
-        this._stepNotesIndex = new Map(); // step -> Array<{ trackKey, note }>
-        this._labelTextureCache = new Map();
 
         this.renderInitialInstruments();
-		
-		
+
         this.setupListeners();
         this.updateGrid();
 
@@ -120,14 +121,14 @@ class PianoRoll {
 
         // Меню в стиле Cubase и автосохранение в кэш
         this.initCubaseMenu();
-			 const isDictationStarted = (window.dictationManager && window.dictationManager.initDictationPageIfNeeded(this));
-			 if (!isDictationStarted) {
-				 this.loadProjectFromCache();
-			 }
+        const isDictationStarted = (window.dictationManager && window.dictationManager.initDictationPageIfNeeded(this));
+        if (!isDictationStarted) {
+            this.loadProjectFromCache();
+        }
         this.startAutoSaveTimer();
 
         // Первичный снимок состояния
-        this.saveState();
+        this.saveState(true);
     }
 
     // --- СИСТЕМА СОХРАНЕНИЯ В КЭШ (LOCALSTORAGE) И МЕНЮ CUBASE ---
@@ -211,7 +212,7 @@ class PianoRoll {
             instrumentTypes: this.instrumentTypes,
             tracks: cleanTracks,
             groups: cleanGroups,
-			audioMeta: this.audioSampleManager ? this.audioSampleManager.serializeForProjectMeta() : null
+            audioMeta: this.audioSampleManager ? this.audioSampleManager.serializeForProjectMeta() : null
         };
     }
 
@@ -250,8 +251,8 @@ class PianoRoll {
             if (!project || !project.tracks) return false;
 
             this.tracks = project.tracks || {};
-			
-			if (!project.version || project.version === '1.0') {
+
+            if (!project.version || project.version === '1.0') {
                 Object.values(project.tracks || {}).forEach(arr => {
                     arr.forEach(n => { n.start *= 2; n.duration *= 2; });
                 });
@@ -259,7 +260,7 @@ class PianoRoll {
                     (g.notePointers || []).forEach(p => { p.start *= 2; p.duration *= 2; });
                 });
             }
-			
+
             this.instrumentTypes = project.instrumentTypes || { 'piano': { name: 'Piano', color: 0x4A90E2 } };
             this.activeTrack = project.activeTrack || Object.keys(this.tracks)[0] || 'piano';
 
@@ -284,12 +285,18 @@ class PianoRoll {
                 return { ...g, notes: groupNotes };
             });
 
+            if (this.instrumentEngine) {
+                this.instrumentEngine.pruneOrphanedTrackChains();
+            }
+
             this.renderInitialInstruments();
             this.updateGrid();
             this.renderNotes();
-			
-			if (project.audioMeta && this.audioSampleManager) this.audioSampleManager.restoreFromProjectMeta(project.audioMeta);
-			
+
+            if (project.audioMeta && this.audioSampleManager) {
+                this.audioSampleManager.restoreFromProjectMeta(project.audioMeta);
+            }
+
             return true;
         } catch (e) {
             console.error('Ошибка загрузки проекта из кэша:', e);
@@ -299,18 +306,26 @@ class PianoRoll {
 
     clearProject() {
         if (confirm('Вы уверены, что хотите очистить весь проект? Все несохраненные изменения будут потеряны.')) {
-            this.saveState();
+            this.saveState(true);
+
+            // Полностью освобождаем WebAudio-цепочки старых дорожек и аудиоклипы из ОЗУ
+            if (this.audioSampleManager) {
+                this.audioSampleManager.clearAllTracksAudio();
+            }
+            if (this.instrumentEngine) {
+                this.instrumentEngine.disposeAllTrackChains();
+            }
+
             this.tracks = { 'piano': [] };
             this.instrumentTypes = { 'piano': { name: 'Piano', color: 0x4A90E2 } };
             this.groups = [];
             this.activeTrack = 'piano';
             this.renderInitialInstruments();
             this.renderNotes();
-			
+
             const userId = this.getCurrentUserId();
             localStorage.removeItem(`daw_project_cache_${userId}`);
         }
-		if (this.audioSampleManager) this.audioSampleManager.clipsByTrack = {}
     }
 
     initCubaseMenu() {
@@ -358,7 +373,7 @@ class PianoRoll {
 
                 if (file.name.endsWith('.xml') || file.name.endsWith('.musicxml')) {
                     const reader = new FileReader();
-                    reader.onload = (evt) => importMusicXML(evt.target.result, this);
+                    reader.onload = (evt) => window.importMusicXML(evt.target.result, this);
                     reader.readAsText(file);
                 } else if (file.name.endsWith('.mid') || file.name.endsWith('.midi')) {
                     const reader = new FileReader();
@@ -366,6 +381,8 @@ class PianoRoll {
                         try {
                             const arrayBuffer = evt.target.result;
                             if (typeof importMIDI === 'function') {
+                                if (this.instrumentEngine) this.instrumentEngine.disposeAllTrackChains();
+                                if (this.audioSampleManager) this.audioSampleManager.clearAllTracksAudio();
                                 importMIDI(arrayBuffer, this);
                             }
                         } catch (error) {
@@ -408,7 +425,7 @@ class PianoRoll {
             if (zoomIn && newH <= oldH) newH = oldH + 1;
             if (!zoomIn && newH >= oldH) newH = oldH - 1;
 
-            const minH = this.config.minCellH || 8;
+            const minH = this.config.inCellH || this.config.minCellH || 8;
             const maxH = this.config.maxCellH || 50;
 
             newH = Math.max(minH, Math.min(maxH, newH));
@@ -492,15 +509,15 @@ class PianoRoll {
         if (this.harmonyManager) {
             this.harmonyManager.muteSoundOnTrackChange();
         }
-		
-		if (window.dictationManager) {
-			 window.dictationManager.onTrackSelected(id, this);
-		}
+
+        if (window.dictationManager) {
+            window.dictationManager.onTrackSelected(id, this);
+        }
 
         this.renderNotes();
     }
 
-addInstrumentToUI(id, name, color) {
+    addInstrumentToUI(id, name, color) {
         const list = document.getElementById('instruments-list');
         if (!list) return;
 
@@ -549,10 +566,7 @@ addInstrumentToUI(id, name, color) {
 
         // Выбор активной дорожки при клике по свободному месту карточки
         item.onclick = (e) => {
-            if (
-                e.target.closest('button') ||
-                e.target.closest('input')
-            ) {
+            if (e.target.closest('button') || e.target.closest('input')) {
                 return;
             }
             this.selectTrack(id);
@@ -568,7 +582,7 @@ addInstrumentToUI(id, name, color) {
             }
         };
 
-        // Быстрая кнопка открытия сетки Драм-машины (появляется, если выбран кит ударных)
+        // Быстрая кнопка открытия сетки Драм-машины
         const openDrumsBtn = item.querySelector('.inst-open-drums-btn');
         openDrumsBtn.onclick = (e) => {
             e.stopPropagation();
@@ -593,7 +607,6 @@ addInstrumentToUI(id, name, color) {
         const volSlider = item.querySelector('.inst-vol-slider');
         const volValSpan = item.querySelector('.inst-vol-val');
 
-        // Начальная синхронизация (ползунок 0..100, но текст может быть до 150%)
         volSlider.value = Math.min(100, inst.volume);
         this.updateVolumeBtnUI(volBtn, item, inst, volSlider, volValSpan);
 
@@ -603,9 +616,8 @@ addInstrumentToUI(id, name, color) {
             this.updateVolumeBtnUI(volBtn, item, inst, volSlider, volValSpan);
             this.renderNotes();
         };
-		
-        // Горизонтальный фейдер громкости
-		// Позволяем тянуть мышкой правее полоски, разгоняя звук со 100% до 150%!
+
+        // Горизонтальный фейдер громкости (с разгоном до 150%)
         let isDraggingFader = false;
         const updateVolFromPointer = (clientX) => {
             const rect = volSlider.getBoundingClientRect();
@@ -615,7 +627,6 @@ addInstrumentToUI(id, name, color) {
             if (ratio <= 1) {
                 newVol = Math.round(Math.max(0, ratio) * 100);
             } else {
-                // Каждые +60px вправо за пределами полоски добавляют до +50% форсажа (максимум 150%)
                 const extraPx = clientX - rect.right;
                 const boost = Math.min(50, Math.round((extraPx / 60) * 50));
                 newVol = 100 + boost;
@@ -632,7 +643,7 @@ addInstrumentToUI(id, name, color) {
             isDraggingFader = true;
             updateVolFromPointer(e.clientX);
 
-            const onMove = ( moveEvt ) => {
+            const onMove = (moveEvt) => {
                 if (!isDraggingFader) return;
                 updateVolFromPointer(moveEvt.clientX);
             };
@@ -654,14 +665,9 @@ addInstrumentToUI(id, name, color) {
                 this.updateVolumeBtnUI(volBtn, item, inst, volSlider, volValSpan);
             }
         };
-		
 
-        volSlider.addEventListener('mouseup', () => {
-            item.draggable = true;
-        });
-        volSlider.addEventListener('mouseleave', () => {
-            item.draggable = true;
-        });
+        volSlider.addEventListener('mouseup', () => { item.draggable = true; });
+        volSlider.addEventListener('mouseleave', () => { item.draggable = true; });
 
         // Переименование дорожки кликом по имени
         const nameSpan = item.querySelector('.inst-name');
@@ -733,7 +739,7 @@ addInstrumentToUI(id, name, color) {
         volBtn.title = `Вкл/Выкл звук (${inst.volume}%)`;
 
         if (volSlider) {
-            volSlider.value = Math.min(100, inst.volume); // Визуально упирается вправо на 100%
+            volSlider.value = Math.min(100, inst.volume);
             volSlider.title = `Громкость: ${inst.volume}% (тяните правее для форсажа до 150%)`;
         }
         if (volValSpan) {
@@ -741,7 +747,7 @@ addInstrumentToUI(id, name, color) {
             volValSpan.classList.toggle('overdrive-boost', inst.volume > 100);
         }
     }
-   
+
     setupDragAndDrop() {
         const list = document.getElementById('instruments-list');
         if (!list) return;
@@ -784,12 +790,10 @@ addInstrumentToUI(id, name, color) {
 
         Object.keys(this.tracks).forEach(trackKey => {
             const notes = this.tracks[trackKey] || [];
-            notes.forEach(note => {
-                const endSlot = note.start + note.duration;
-                if (endSlot > maxEndSlot) {
-                    maxEndSlot = endSlot;
-                }
-            });
+            for (let i = 0; i < notes.length; i++) {
+                const endSlot = notes[i].start + notes[i].duration;
+                if (endSlot > maxEndSlot) maxEndSlot = endSlot;
+            }
         });
 
         const timeSigVal = document.getElementById('select-time-sig')?.value || '4/4';
@@ -907,7 +911,7 @@ addInstrumentToUI(id, name, color) {
             backgroundAlpha: 0,
             antialias: true,
             autoDensity: true,
-            resolution: Math.max(1, window.devicePixelRatio)
+            resolution: Math.min(2, Math.max(1, window.devicePixelRatio || 1)) // Ограничиваем до 2x на 3x/4x экранах для экономии VRAM
         });
 
         const canvas = this.app.view;
@@ -920,8 +924,31 @@ addInstrumentToUI(id, name, color) {
 
         container.appendChild(canvas);
 
+        // Иерархия постоянных переиспользуемых слоев (0 аллокаций новых PIXI.Graphics при перерисовке!)
         this.notesLayer = new PIXI.Container();
+        this.harmonyHighlightGraphics = new PIXI.Graphics();
+        this.bgGraphics = new PIXI.Graphics();
+        this.groupGlowGraphics = new PIXI.Graphics();
+        this.groupEdgesSubLayer = new PIXI.Container();
+        this.activeGraphics = new PIXI.Graphics();
+        this.labelsSubLayer = new PIXI.Container();
+        this.dynamicUiSubLayer = new PIXI.Container(); // Плашки групп и названия аккордов (корректно очищаются через destroy)
+
+        this.notesLayer.addChild(
+            this.harmonyHighlightGraphics,
+            this.bgGraphics,
+            this.groupGlowGraphics,
+            this.groupEdgesSubLayer,
+            this.activeGraphics,
+            this.labelsSubLayer,
+            this.dynamicUiSubLayer
+        );
+
         this.measuresLayer = new PIXI.Container();
+        this.measuresBgGraphics = new PIXI.Graphics();
+        this.measuresLabelsLayer = new PIXI.Container();
+        this.measuresLayer.addChild(this.measuresBgGraphics, this.measuresLabelsLayer);
+
         this.selectionGraphics = new PIXI.Graphics();
         this.playhead = new PIXI.Graphics();
 
@@ -930,12 +957,11 @@ addInstrumentToUI(id, name, color) {
     }
 
     initAudio() {
-        // Увеличиваем размер аудио-буфера для стабильной работы множества дорожек и эффектов без треска
         try {
             Tone.context.lookAhead = 0.08; // 80 мс упреждающего планирования без проглатывания нот
         } catch (e) {}
 
-        // Метроном с легким синтезатором
+        // Метроном создается лениво только при включении
         this.metronomeClick = null;
         Tone.Transport.bpm.value = 120;
         this._lastScheduledStep = -1;
@@ -945,12 +971,10 @@ addInstrumentToUI(id, name, color) {
             const ppq = Tone.Transport.PPQ;
             const step = Math.floor(currentTicks / (ppq / 8));
 
-            // Защита от повторного срабатывания одного и того же шага
             if (step === this._lastScheduledStep) return;
             this._lastScheduledStep = step;
             this.currentStep = step;
 
-            // ВАЖНО: Отрисовку графики PixiJS синхронизируем с видеокадром отдельно от аудио-таймера!
             const progressPx = step * this.config.cellW;
             Tone.Draw.schedule(() => {
                 this.updatePlayhead(progressPx);
@@ -995,7 +1019,7 @@ addInstrumentToUI(id, name, color) {
             }
         }, "32n");
     }
-	
+
     playNotePreview(pitch, velocity = 100) {
         if (Tone.context.state !== 'running') Tone.start();
         const trackInst = this.instrumentTypes[this.activeTrack];
@@ -1005,7 +1029,7 @@ addInstrumentToUI(id, name, color) {
         if (this.instrumentEngine) {
             const durSec = Tone.Transport.toSeconds("32n") * 2;
             this.instrumentEngine.triggerTrackNote(this.activeTrack, pitch, durSec, undefined, normVel);
-        } else {
+        } else if (this.synth) {
             const freq = Tone.Frequency(pitch, "midi").toFrequency();
             this.synth.triggerAttackRelease(freq, "32n", undefined, normVel);
         }
@@ -1048,9 +1072,31 @@ addInstrumentToUI(id, name, color) {
         this.renderMeasureNumbers();
     }
 
+    _getCachedMeasureTexture(measureNum) {
+        if (!this.app || !this.app.renderer) return null;
+        if (!this._measureTextureCache.has(measureNum)) {
+            const txt = new PIXI.Text(String(measureNum), {
+                fontSize: 10,
+                fill: '#4A90E2',
+                fontWeight: 'bold',
+                fontFamily: 'Segoe UI, sans-serif'
+            });
+            txt.resolution = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+            const tex = this.app.renderer.generateTexture(txt);
+            txt.destroy();
+            this._measureTextureCache.set(measureNum, tex);
+        }
+        return this._measureTextureCache.get(measureNum);
+    }
+
     renderMeasureNumbers() {
-        if (!this.measuresLayer) return;
-        this.measuresLayer.removeChildren();
+        if (!this.measuresLayer || !this.measuresBgGraphics) return;
+
+        // Уничтожаем только легкие спрайты прошлого кадра, сохраняя закэшированные текстуры цифр тактов в GPU!
+        const oldLabels = this.measuresLabelsLayer.removeChildren();
+        for (let i = 0; i < oldLabels.length; i++) {
+            oldLabels[i].destroy({ children: true, texture: false, baseTexture: false });
+        }
 
         const timeSigVal = document.getElementById('select-time-sig')?.value || '4/4';
         const [beatsStr, beatTypeStr] = timeSigVal.split('/');
@@ -1062,24 +1108,26 @@ addInstrumentToUI(id, name, color) {
         const measureWidthPx = beatsPerMeasure * this.config.cellW;
         const totalMeasures = Math.ceil(this.config.gridSize / beatsPerMeasure);
 
-        const bg = new PIXI.Graphics();
-        bg.beginFill(0x1e1e1e, 0.85);
-        bg.drawRect(0, 0, this.config.gridSize * this.config.cellW, 18);
-        bg.endFill();
-        this.measuresLayer.addChild(bg);
+        this.measuresBgGraphics.clear();
+        this.measuresBgGraphics.beginFill(0x1e1e1e, 0.85);
+        this.measuresBgGraphics.drawRect(0, 0, this.config.gridSize * this.config.cellW, 18);
+        this.measuresBgGraphics.endFill();
 
-        const textStyle = new PIXI.TextStyle({
-            fontSize: 10,
-            fill: '#4A90E2',
-            fontWeight: 'bold',
-            fontFamily: 'Segoe UI, sans-serif'
-        });
+        const container = document.getElementById('editor-container');
+        const viewLeft = container ? Math.max(0, container.scrollLeft - 450) : 0;
+        const viewRight = container ? (container.scrollLeft + container.clientWidth + 450) : Infinity;
 
-        for (let m = 0; m < totalMeasures; m++) {
-            const txt = new PIXI.Text((m + 1).toString(), textStyle);
-            txt.x = m * measureWidthPx + 4;
-            txt.y = 2;
-            this.measuresLayer.addChild(txt);
+        const firstM = Math.max(0, Math.floor(viewLeft / Math.max(1, measureWidthPx)));
+        const lastM = Math.min(totalMeasures - 1, Math.ceil(viewRight / Math.max(1, measureWidthPx)));
+
+        for (let m = firstM; m <= lastM; m++) {
+            const tex = this._getCachedMeasureTexture(m + 1);
+            if (tex) {
+                const spr = new PIXI.Sprite(tex);
+                spr.x = m * measureWidthPx + 4;
+                spr.y = 2;
+                this.measuresLabelsLayer.addChild(spr);
+            }
         }
     }
 
@@ -1110,17 +1158,21 @@ addInstrumentToUI(id, name, color) {
 
         const container = document.getElementById('editor-container');
         if (container) {
+            this._lastRenderedScrollLeft = 0;
+
             container.addEventListener('scroll', () => {
                 this.clearHoverTooltip();
                 if (this.measuresLayer) {
                     this.measuresLayer.y = container.scrollTop;
                 }
-                // Если включены подписи нот — плавно дорисовываем их для новой видимой области экрана
-                if (this.noteLabelMode !== 0) {
-                    clearTimeout(this._scrollLabelsTimer);
-                    this._scrollLabelsTimer = setTimeout(() => {
-                        this.renderNotes();
-                    }, 90);
+                // Если прокрутили по горизонтали достаточно далеко — плавно дорисовываем ноты и такты видимого окна
+                if (Math.abs(container.scrollLeft - this._lastRenderedScrollLeft) > 220) {
+                    clearTimeout(this._scrollCullTimer);
+                    this._scrollCullTimer = setTimeout(() => {
+                        this._lastRenderedScrollLeft = container.scrollLeft;
+                        this.renderMeasureNumbers();
+                        this.renderNotes(true); // skipRebuildIndex = true (ноты не менялись, экономим CPU!)
+                    }, 50);
                 }
             });
 
@@ -1182,7 +1234,7 @@ addInstrumentToUI(id, name, color) {
                 Object.keys(this.tracks).forEach(tid => this.instrumentEngine.getOrCreateTrackChain(tid));
             }
             Tone.Transport.start();
-			if (this.audioSampleManager) {
+            if (this.audioSampleManager) {
                 this.audioSampleManager.startRealtimeAudioPlayback(this.currentStep);
             }
             this.isPlaying = true;
@@ -1191,7 +1243,7 @@ addInstrumentToUI(id, name, color) {
 
         this.bindEvent('btn-stop', 'click', () => {
             Tone.Transport.stop();
-			if (this.audioSampleManager) {
+            if (this.audioSampleManager) {
                 this.audioSampleManager.stopAllAudioPlayback();
             }
             Tone.Transport.seconds = 0;
@@ -1326,7 +1378,7 @@ addInstrumentToUI(id, name, color) {
                 if (file) {
                     const reader = new FileReader();
                     reader.onload = (evt) => {
-                        importMusicXML(evt.target.result, this);
+                        window.importMusicXML(evt.target.result, this);
                     };
                     reader.readAsText(file);
                 }
@@ -1341,7 +1393,6 @@ addInstrumentToUI(id, name, color) {
             const x = e.clientX - rect.left;
             const y = e.clientY - rect.top;
 
-            // Проверка попадания в плашку любой из групп (только если группа сейчас отображается)
             const clickedOnBadge = this.groups.some(group => {
                 if (!this._visibleGroupIds || !this._visibleGroupIds.has(group.id)) return false;
 
@@ -1388,7 +1439,7 @@ addInstrumentToUI(id, name, color) {
                         return;
                     }
 
-                    // 1. Сначала проверяем двойной клик для удаления ноты (работает и в режиме Velocity!)
+                    // 1. Двойной клик для удаления ноты
                     if (e.detail === 2) {
                         this.saveState();
                         if (this.selectedNotes.has(foundNote)) {
@@ -1403,7 +1454,7 @@ addInstrumentToUI(id, name, color) {
 
                     this.playNotePreview(foundNote.pitch, foundNote.velocity ?? 100);
 
-                    // 2. Проверяем удлинение за левый или правый край ноты (работает и в режиме Velocity!)
+                    // 2. Удлинение за левый или правый край ноты
                     const noteStartX = foundNote.start * this.config.cellW;
                     const noteEndX = (foundNote.start + foundNote.duration) * this.config.cellW;
                     const isRightEdge = x > noteEndX - 6;
@@ -1425,7 +1476,7 @@ addInstrumentToUI(id, name, color) {
                         return;
                     }
 
-                    // 3. Если включен режим Громкости и тянем за центр ноты — меняем Velocity
+                    // 3. Режим Громкости (Velocity)
                     if (this.isVelocityMode) {
                         this.isChangingVelocity = true;
                         this.saveState();
@@ -1440,7 +1491,7 @@ addInstrumentToUI(id, name, color) {
                         return;
                     }
 
-                    // 4. Иначе — обычное перетаскивание нот
+                    // 4. Обычное перетаскивание нот
                     this.isMultiDragging = true;
                     this.saveState();
                     this.dragStartData = {
@@ -1478,7 +1529,6 @@ addInstrumentToUI(id, name, color) {
                     this.showContextMenu(e.clientX, e.clientY, 'grid', { slot: timeSlot, pitch: pitch });
                 }
             }
-
         };
 
         window.onmousemove = (e) => {
@@ -1507,7 +1557,8 @@ addInstrumentToUI(id, name, color) {
                     this.selectionGraphics.endFill();
 
                     const activeNotes = this.tracks[this.activeTrack] || [];
-                    activeNotes.forEach(n => {
+                    for (let i = 0; i < activeNotes.length; i++) {
+                        const n = activeNotes[i];
                         const nx = n.start * this.config.cellW;
                         const ny = (this.config.numNotes - 1 - (n.pitch - this.config.baseNote)) * this.config.cellH;
                         const nw = n.duration * this.config.cellW;
@@ -1519,9 +1570,9 @@ addInstrumentToUI(id, name, color) {
                         } else if (!e.shiftKey) {
                             this.selectedNotes.delete(n);
                         }
-                    });
+                    }
 
-                    this.renderNotes();
+                    this.renderNotes(true); // Во время движения рамки аудио-индекс пересобирать не нужно!
                     return;
                 }
 
@@ -1577,9 +1628,7 @@ addInstrumentToUI(id, name, color) {
                     if (this.resizeSide === 'right') {
                         let canResize = true;
                         this.resizeStartData.notes.forEach(item => {
-                            if (item.originalDuration + snappedDiff < 1) {
-                                canResize = false;
-                            }
+                            if (item.originalDuration + snappedDiff < 1) canResize = false;
                         });
 
                         if (canResize) {
@@ -1592,9 +1641,7 @@ addInstrumentToUI(id, name, color) {
                         this.resizeStartData.notes.forEach(item => {
                             const newStart = item.originalStart + snappedDiff;
                             const newDuration = item.originalDuration - snappedDiff;
-                            if (newStart < 0 || newDuration < 1) {
-                                canResize = false;
-                            }
+                            if (newStart < 0 || newDuration < 1) canResize = false;
                         });
 
                         if (canResize) {
@@ -1621,7 +1668,6 @@ addInstrumentToUI(id, name, color) {
             );
 
             if (foundNote) {
-                // Показываем вспомогательные подписи группы (название, склад, анализ лада)
                 if (this.groups && this.groups.length > 0) {
                     const hoveredGroup = this.groups.find(g => g.notes && g.notes.includes(foundNote));
                     if (hoveredGroup) {
@@ -1675,10 +1721,11 @@ addInstrumentToUI(id, name, color) {
                     const pitch = this.config.baseNote + (this.config.numNotes - 1 - noteIndex);
                     const snappedStart = Math.floor(timeSlot / snapStepSlots) * snapStepSlots;
 
-                    this.saveState();
                     if (this.chordManager && typeof this.chordManager.addChord === 'function') {
+                        // Внутри addChord уже вызывается saveState() — избегаем двойного снимка в памяти!
                         this.chordManager.addChord(pitch, snappedStart);
                     } else {
+                        this.saveState();
                         this.addNote(pitch, snappedStart);
                     }
                 }
@@ -1696,9 +1743,16 @@ addInstrumentToUI(id, name, color) {
         };
     }
 
-    // --- ИСТОРИЯ ДЕЙСТВИЙ (UNDO / REDO) ---
+    // --- ИСТОРИЯ ДЕЙСТВИЙ (UNDO / REDO) С ЖЁСТКИМ ЛИМИТОМ В 10 ШАГОВ ---
 
-    saveState() {
+    saveState(force = false) {
+        const now = Date.now();
+        // Защита от случайного двойного вызова saveState() в рамках одного и того же синхронного действия (<25 мс)
+        if (!force && (now - this._lastSaveTime < 25) && this.history.length > 0) {
+            return;
+        }
+        this._lastSaveTime = now;
+
         if (this.historyIndex < this.history.length - 1) {
             this.history = this.history.slice(0, this.historyIndex + 1);
         }
@@ -1709,7 +1763,13 @@ addInstrumentToUI(id, name, color) {
         };
 
         this.history.push(state);
-        this.historyIndex++;
+
+        // Строго ограничиваем историю последними 10 шагами (1 стартовый + 10 действий = максимум 11 снимков)
+        const maxSnapshots = (this.config.maxHistorySteps || 10) + 1;
+        while (this.history.length > maxSnapshots) {
+            this.history.shift();
+        }
+        this.historyIndex = this.history.length - 1;
     }
 
     undo() {
@@ -1737,6 +1797,10 @@ addInstrumentToUI(id, name, color) {
             this.selectedNotes.clear();
         }
 
+        if (this.instrumentEngine) {
+            this.instrumentEngine.pruneOrphanedTrackChains();
+        }
+
         this.renderNotes();
     }
 
@@ -1760,16 +1824,12 @@ addInstrumentToUI(id, name, color) {
 
     // --- ОПЕРАЦИИ С НОТАМИ И АВТОДОБАВЛЕНИЕ В ГРУППЫ ---
 
-    /**
-     * Автоматически добавляет новую ноту в существующую группу активного трека,
-     * если она попадает в её границы или достаточно близко к ней.
-     */
     autoAddNoteToNearbyGroup(newNote) {
         if (!this.groups || this.groups.length === 0 || !newNote) return;
 
         const activeTrackNotes = this.tracks[this.activeTrack] || [];
-        const tMargin = 4; // Допуск по времени: 4 слота (1 четверть)
-        const pMargin = 5; // Допуск по высоте: 5 полутонов (кварта)
+        const tMargin = 4;
+        const pMargin = 5;
 
         const noteStart = newNote.start;
         const noteEnd = newNote.start + newNote.duration;
@@ -1842,15 +1902,11 @@ addInstrumentToUI(id, name, color) {
             'A9': ["A3", "C#4", "E4", "G4", "B4"]
         };
         const notes = chordPitches[chord] || ["A3", "C#4", "E4"];
-        this.synth.triggerAttackRelease(notes, "0.5s");
+        if (this.synth) this.synth.triggerAttackRelease(notes, "0.5s");
     }
 
     // --- УПРАВЛЕНИЕ ИСЧЕЗАЮЩИМИ ПОДПИСЯМИ ГРУПП ---
 
-    /**
-     * Показывает вспомогательные элементы группы (склад, название, панель лада)
-     * и скрывает их с задержкой после отведения курсора.
-     */
     revealGroupUI(groupId, delayMs = 2500) {
         if (!this._groupHideTimers) this._groupHideTimers = {};
         if (!this._visibleGroupIds) this._visibleGroupIds = new Set();
@@ -1886,49 +1942,57 @@ addInstrumentToUI(id, name, color) {
         }, delayMs);
     }
 
-    // --- ОСНОВНАЯ ОТРИСОВКА (НОТЫ, КОНТУРНОЕ СВЕЧЕНИЕ, СВЯЗКИ, СКЛАД И ГАРМОНИЯ) ---
+    // --- ОСНОВНАЯ ОТРИСОВКА (НОТЫ, КОНТУРНОЕ СВЕЧЕНИЕ, СВЯЗКИ, СКЛАД И ГАРМОНИЯ) БЕЗ УТЕЧЕК PIXIJS ---
 
-    renderNotes() {
-		
-		this.rebuildPlaybackIndex();
+    renderNotes(skipRebuildIndex = false) {
+        if (!skipRebuildIndex) {
+            this.rebuildPlaybackIndex();
+            this.updateGridSize();
+        }
 
         const editorContainer = document.getElementById('editor-container');
-        const viewLeft = editorContainer ? Math.max(0, editorContainer.scrollLeft - 400) : 0;
-        const viewRight = editorContainer ? (editorContainer.scrollLeft + editorContainer.clientWidth + 400) : Infinity;
+        const viewLeft = editorContainer ? Math.max(0, editorContainer.scrollLeft - 450) : 0;
+        const viewRight = editorContainer ? (editorContainer.scrollLeft + editorContainer.clientWidth + 450) : Infinity;
 
-        // Отдельный легкий контейнер под спрайты подписей нот
-        this.labelsSubLayer = new PIXI.Container();
-		
-        this.updateGridSize();
-        this.notesLayer.removeChildren();
+        // 0. Безопасно очищаем переиспользуемые графические слои и уничтожаем временные контейнеры прошлого кадра
+        this.harmonyHighlightGraphics.clear();
+        this.bgGraphics.clear();
+        this.groupGlowGraphics.clear();
+        this.activeGraphics.clear();
 
-        const harmonyHighlightGraphics = new PIXI.Graphics();
-        const bgGraphics = new PIXI.Graphics();
-        const groupLinksGraphics = new PIXI.Graphics(); // Слой контурного свечения и связок (ЗА нотами)
-        const activeGraphics = new PIXI.Graphics();
+        // Спрайты подписей используют общий кэш текстур _labelTextureCache — уничтожаем только обертки Sprite!
+        const oldSprites = this.labelsSubLayer.removeChildren();
+        for (let i = 0; i < oldSprites.length; i++) {
+            oldSprites[i].destroy({ children: true, texture: false, baseTexture: false });
+        }
 
-        this.notesLayer.addChild(harmonyHighlightGraphics);
-        this.notesLayer.addChild(bgGraphics);
-        this.notesLayer.addChild(groupLinksGraphics);
-        this.notesLayer.addChild(activeGraphics);
-		this.notesLayer.addChild(this.labelsSubLayer);
+        // Графику нитей групп и динамические плашки PIXI.Text уничтожаем полностью вместе с их временными текстурами!
+        const oldEdges = this.groupEdgesSubLayer.removeChildren();
+        for (let i = 0; i < oldEdges.length; i++) {
+            oldEdges[i].destroy({ children: true });
+        }
+        const oldUi = this.dynamicUiSubLayer.removeChildren();
+        for (let i = 0; i < oldUi.length; i++) {
+            oldUi[i].destroy({ children: true, texture: true, baseTexture: true });
+        }
 
         const harmonyNotes = this.tracks['harmony'] || [];
         const chordBlocks = this.groupHarmonyNotesIntoChords(harmonyNotes);
 
-        // 1. Подсветка и подписи аккордов гармонии
+        // 1. Подсветка и подписи аккордов гармонии (с отсечением по экрану)
         if (chordBlocks.length > 0) {
             const totalHeight = this.config.numNotes * this.config.cellH;
 
             chordBlocks.forEach(chord => {
                 const startX = chord.startSlot * this.config.cellW;
                 const widthPx = chord.durationSlots * this.config.cellW;
+                if (startX + widthPx < viewLeft || startX > viewRight) return;
 
                 const overlayAlpha = this.harmonyManager && this.harmonyManager.isActive ? 0.15 : 0.06;
-                harmonyHighlightGraphics.beginFill(0x4A90E2, overlayAlpha);
-                harmonyHighlightGraphics.lineStyle(1, 0x4A90E2, 0.3);
-                harmonyHighlightGraphics.drawRect(startX, 0, widthPx, totalHeight);
-                harmonyHighlightGraphics.endFill();
+                this.harmonyHighlightGraphics.beginFill(0x4A90E2, overlayAlpha);
+                this.harmonyHighlightGraphics.lineStyle(1, 0x4A90E2, 0.3);
+                this.harmonyHighlightGraphics.drawRect(startX, 0, widthPx, totalHeight);
+                this.harmonyHighlightGraphics.endFill();
 
                 const rootName = NOTE_NAMES_LATIN[chord.root % 12];
                 const labelText = new PIXI.Text(`${rootName} ${chord.type}`, {
@@ -1940,7 +2004,7 @@ addInstrumentToUI(id, name, color) {
                 });
                 labelText.x = startX + 6;
                 labelText.y = 6;
-                this.notesLayer.addChild(labelText);
+                this.dynamicUiSubLayer.addChild(labelText);
             });
         }
 
@@ -1948,47 +2012,55 @@ addInstrumentToUI(id, name, color) {
             this.harmonyManager.renderChordBoxes(chordBlocks);
         }
 
-        // 2. Отрисовка неактивных треков
-        Object.keys(this.tracks).forEach(trackKey => {
-            if (trackKey === this.activeTrack) return;
+        // 2. Отрисовка неактивных треков (с Viewport Culling по X)
+        const trackKeys = Object.keys(this.tracks);
+        for (let t = 0; t < trackKeys.length; t++) {
+            const trackKey = trackKeys[t];
+            if (trackKey === this.activeTrack) continue;
+            if (trackKey === 'dict_answer' && window.dictationManager && !window.dictationManager.isChecked) {
+                continue;
+            }
 
             const trackConfig = this.instrumentTypes[trackKey] || { color: 0x777777 };
             const notes = this.tracks[trackKey] || [];
+            if (notes.length === 0) continue;
 
-            notes.forEach(n => {
+            this.bgGraphics.beginFill(trackConfig.color, 0.35);
+            this.bgGraphics.lineStyle(1, trackConfig.color, 0.5);
+
+            for (let i = 0; i < notes.length; i++) {
+                const n = notes[i];
                 const x = n.start * this.config.cellW;
-                const y = (this.config.numNotes - 1 - (n.pitch - this.config.baseNote)) * this.config.cellH;
                 const w = n.duration * this.config.cellW;
+                if (x + w < viewLeft || x > viewRight) continue;
 
-                bgGraphics.beginFill(trackConfig.color, 0.35);
-                bgGraphics.lineStyle(1, trackConfig.color, 0.5);
-                bgGraphics.drawRoundedRect(x + 1, y + 1, w - 2, this.config.cellH - 2, 3);
-                bgGraphics.endFill();
-            });
-			
-			// В режиме диктанта скрываем эталонный трек "Проверить ответ", пока он не активирован
-			 if (trackKey === 'dict_answer' && window.dictationManager && !window.dictationManager.isChecked) {
-				 return;
-			 }
-        });
+                const y = (this.config.numNotes - 1 - (n.pitch - this.config.baseNote)) * this.config.cellH;
+                this.bgGraphics.drawRoundedRect(x + 1, y + 1, w - 2, this.config.cellH - 2, 3);
+            }
+            this.bgGraphics.endFill();
+        }
 
-        // 3. Отрисовка активного трека
+        // 3. Отрисовка активного трека (с Viewport Culling по X)
         const activeTrackConfig = this.instrumentTypes[this.activeTrack] || { color: 0x4A90E2 };
         const activeNotes = this.tracks[this.activeTrack] || [];
 
-        activeNotes.forEach(n => {
+        for (let i = 0; i < activeNotes.length; i++) {
+            const n = activeNotes[i];
             const x = n.start * this.config.cellW;
-            const y = (this.config.numNotes - 1 - (n.pitch - this.config.baseNote)) * this.config.cellH;
             const w = n.duration * this.config.cellW;
+            if (x + w < viewLeft || x > viewRight) continue;
+
+            const y = (this.config.numNotes - 1 - (n.pitch - this.config.baseNote)) * this.config.cellH;
 
             const isSelected = this.selectedNotes && this.selectedNotes.has(n);
             const noteVel = (n.velocity !== undefined) ? n.velocity : 100;
 
-            const parentGroup = this.groups ? this.groups.find(g => g.notes.includes(n)) : null;
+            const parentGroup = (this.groups && this.groups.length > 0)
+                ? this.groups.find(g => g.notes.includes(n))
+                : null;
 
             let fillColor;
             if (this.isVelocityMode) {
-                // При включенной кнопке "Громкость" — приоритет цветовой индикации Velocity
                 fillColor = this.getVelocityColor(noteVel);
             } else if (parentGroup && parentGroup.analysisEnabled && this.harmonyAnalyzer) {
                 fillColor = this.harmonyAnalyzer.getNoteColorInScale(
@@ -2008,25 +2080,24 @@ addInstrumentToUI(id, name, color) {
                     fillColor = 0xE74C3C;
                 }
             }
-			
-			//Подкрашиваем красно-зеленым ноты при проверке диктанта
-			if (window.dictationManager && window.dictationManager.isDictationMode && window.dictationManager.isChecked) {
-				const checkRes = window.dictationManager.noteCheckResults.get(n);
-				if (checkRes === 'correct') fillColor = 0x2ECC71;
-				else if (checkRes === 'wrong') fillColor = 0xE74C3C;
-			}
+
+            if (window.dictationManager && window.dictationManager.isDictationMode && window.dictationManager.isChecked) {
+                const checkRes = window.dictationManager.noteCheckResults.get(n);
+                if (checkRes === 'correct') fillColor = 0x2ECC71;
+                else if (checkRes === 'wrong') fillColor = 0xE74C3C;
+            }
 
             const lineWidth = isSelected ? 2 : 1;
             const lineColor = 0xffffff;
             const lineAlpha = isSelected ? 1 : 0.8;
 
-            activeGraphics.beginFill(fillColor, 1.0);
-            activeGraphics.lineStyle(lineWidth, lineColor, lineAlpha);
-            activeGraphics.drawRoundedRect(x + 1, y + 1, w - 2, this.config.cellH - 2, 3);
-            activeGraphics.endFill();
+            this.activeGraphics.beginFill(fillColor, 1.0);
+            this.activeGraphics.lineStyle(lineWidth, lineColor, lineAlpha);
+            this.activeGraphics.drawRoundedRect(x + 1, y + 1, w - 2, this.config.cellH - 2, 3);
+            this.activeGraphics.endFill();
 
-            // Рисуем подпись ТОЛЬКО если включен режим подписей и нота попадает в видимое окно экрана!
-            if (this.noteLabelMode !== 0 && (x + w >= viewLeft) && (x <= viewRight) && w >= 16) {
+            // Рисуем подпись ТОЛЬКО если включен режим подписей и ширина кирпичика достаточна
+            if (this.noteLabelMode !== 0 && w >= 16) {
                 const labelStr = this.getNoteLabelText(n.pitch);
                 if (labelStr) {
                     const fontSize = Math.max(9, Math.min(12, Math.floor(this.config.cellH * 0.55)));
@@ -2040,26 +2111,26 @@ addInstrumentToUI(id, name, color) {
                     }
                 }
             }
-        });
+        }
 
         // 4. Отрисовка контурного свечения, связок голосоведения и исчезающих плашек групп
         this._groupPixiOverlays = {};
         if (!this._visibleGroupIds) this._visibleGroupIds = new Set();
 
         if (this.groups && this.groups.length > 0) {
-            // Цвет активного голоса/инструмента используется для свечения и нитей
             const trackColor = activeTrackConfig.color || 0x4A90E2;
+            const activeTrackNotesSet = new Set(activeNotes);
 
             this.groups.forEach(group => {
-                const activeTrackNotes = this.tracks[this.activeTrack] || [];
-                const validNotes = group.notes.filter(n => activeTrackNotes.includes(n));
-
+                const validNotes = group.notes.filter(n => activeTrackNotesSet.has(n));
                 if (validNotes.length === 0) return;
 
                 const minStart = Math.min(...validNotes.map(n => n.start));
+                const maxEnd = Math.max(...validNotes.map(n => n.start + n.duration));
+                if (maxEnd * this.config.cellW < viewLeft || minStart * this.config.cellW > viewRight) return;
+
                 const isGroupVisible = this._visibleGroupIds.has(group.id);
 
-                // Первая по времени нота (среди одновременных первых — самая верхняя)
                 const firstNotes = validNotes.filter(n => n.start === minStart);
                 const topFirstNote = firstNotes.reduce((a, b) => (a.pitch >= b.pitch ? a : b), firstNotes[0]);
 
@@ -2067,9 +2138,7 @@ addInstrumentToUI(id, name, color) {
                 const firstNoteRowIdx = (this.config.numNotes - 1) - (topFirstNote.pitch - this.config.baseNote);
                 const firstNoteY = firstNoteRowIdx * this.config.cellH;
 
-                // 4.1. Плавное фоновое свечение по контуру крайних нот (остаётся всегда)
-                // СБРОС lineStyle(0) исправляет баг с появлением обводки у 2-й и следующих групп
-                groupLinksGraphics.lineStyle(0);
+                this.groupGlowGraphics.lineStyle(0);
 
                 const sliceMap = new Map();
                 validNotes.forEach(n => {
@@ -2113,14 +2182,14 @@ addInstrumentToUI(id, name, color) {
                         { alpha: 0.08, pad: 6 },
                         { alpha: 0.14, pad: 0 }
                     ].forEach(layer => {
-                        groupLinksGraphics.beginFill(trackColor, layer.alpha);
-                        groupLinksGraphics.moveTo(topPoints[0].x - layer.pad, topPoints[0].y - layer.pad);
+                        this.groupGlowGraphics.beginFill(trackColor, layer.alpha);
+                        this.groupGlowGraphics.moveTo(topPoints[0].x - layer.pad, topPoints[0].y - layer.pad);
 
                         for (let i = 0; i < topPoints.length - 1; i++) {
                             const p0 = topPoints[i];
                             const p1 = topPoints[i + 1];
                             const midX = (p0.x + p1.x) / 2;
-                            groupLinksGraphics.bezierCurveTo(
+                            this.groupGlowGraphics.bezierCurveTo(
                                 midX, p0.y - layer.pad,
                                 midX, p1.y - layer.pad,
                                 p1.x + (i === topPoints.length - 2 ? layer.pad : 0), p1.y - layer.pad
@@ -2128,26 +2197,25 @@ addInstrumentToUI(id, name, color) {
                         }
 
                         const lastBot = bottomPoints[bottomPoints.length - 1];
-                        groupLinksGraphics.lineTo(lastBot.x + layer.pad, lastBot.y + layer.pad);
+                        this.groupGlowGraphics.lineTo(lastBot.x + layer.pad, lastBot.y + layer.pad);
 
                         for (let i = bottomPoints.length - 1; i > 0; i--) {
                             const p0 = bottomPoints[i];
                             const p1 = bottomPoints[i - 1];
                             const midX = (p0.x + p1.x) / 2;
-                            groupLinksGraphics.bezierCurveTo(
+                            this.groupGlowGraphics.bezierCurveTo(
                                 midX, p0.y + layer.pad,
                                 midX, p1.y + layer.pad,
                                 p1.x - (i === 1 ? layer.pad : 0), p1.y + layer.pad
                             );
                         }
 
-                        groupLinksGraphics.closePath();
-                        groupLinksGraphics.endFill();
+                        this.groupGlowGraphics.closePath();
+                        this.groupGlowGraphics.endFill();
                     });
                 }
 
-                // 4.2. Связующие нити голосоведения (SATB) в отдельном графическом слое,
-                // чтобы они исчезали вместе с надписями при отведении курсора
+                // 4.2. Связующие нити голосоведения (SATB)
                 const voiceData = (this.harmonyAnalyzer && typeof this.harmonyAnalyzer.analyzeGroupTextureAndVoiceLeading === 'function')
                     ? this.harmonyAnalyzer.analyzeGroupTextureAndVoiceLeading(validNotes)
                     : { texture: { label: '', color: trackColor }, edges: [] };
@@ -2165,21 +2233,18 @@ addInstrumentToUI(id, name, color) {
                     const startX = fromX > toX ? (edge.from.start + edge.from.duration * 0.5) * this.config.cellW : fromX;
                     const dx = Math.max(18, Math.abs(toX - startX) * 0.5);
 
-                    // Мягкий ореол нити в цвет голоса
                     edgesGraphics.lineStyle(5, trackColor, 0.16);
                     edgesGraphics.moveTo(startX, fromY);
                     edgesGraphics.bezierCurveTo(startX + dx, fromY, toX - dx, toY, toX, toY);
 
-                    // Основная нить голосоведения в цвет голоса
                     edgesGraphics.lineStyle(2, trackColor, 0.55);
                     edgesGraphics.moveTo(startX, fromY);
                     edgesGraphics.bezierCurveTo(startX + dx, fromY, toX - dx, toY, toX, toY);
-			});
+                });
 
-                // Добавляем нити в groupLinksGraphics (чтобы оставались на фоне ЗА нотами)
-                groupLinksGraphics.addChild(edgesGraphics);
-				
-				// 4.3. Плашка "Группа нот #" — строго над первой верхней нотой группы
+                this.groupEdgesSubLayer.addChild(edgesGraphics);
+
+                // 4.3. Плашка "Группа нот #"
                 const badgeContainer = new PIXI.Container();
                 badgeContainer.eventMode = 'static';
                 badgeContainer.cursor = 'grab';
@@ -2195,7 +2260,7 @@ addInstrumentToUI(id, name, color) {
                     fontWeight: '600',
                     fill: 0xFFFFFF
                 });
-                labelText.resolution = Math.max(2, window.devicePixelRatio || 1);
+                labelText.resolution = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
 
                 const badgeWidth = labelText.width + (badgePaddingX * 2);
 
@@ -2214,7 +2279,6 @@ addInstrumentToUI(id, name, color) {
                 badgeContainer.x = firstNoteX;
                 badgeContainer.y = badgeY;
 
-                // При наведении на плашку группы — удерживаем все подписи группы видимыми
                 badgeContainer.on('pointerover', () => this.revealGroupUI(group.id, 3000));
                 badgeContainer.on('pointermove', () => this.revealGroupUI(group.id, 3000));
 
@@ -2265,10 +2329,10 @@ addInstrumentToUI(id, name, color) {
                     this.renameGroup(group, badgeContainer);
                 });
 
-                this.notesLayer.addChild(badgeContainer);
-                this._groupPixiOverlays[group.id] = [badgeContainer];
+                this.dynamicUiSubLayer.addChild(badgeContainer);
+                this._groupPixiOverlays[group.id] = [badgeContainer, edgesGraphics];
 
-                // 4.4. Плашка типа склада ("Мелодия" / "Аккорды") — строго НАД плашкой "Группа нот #"
+                // 4.4. Плашка типа склада ("Мелодия" / "Аккорды")
                 if (voiceData.texture && voiceData.texture.label) {
                     const textureText = new PIXI.Text(voiceData.texture.label, {
                         fontFamily: 'system-ui, -apple-system, sans-serif',
@@ -2276,7 +2340,7 @@ addInstrumentToUI(id, name, color) {
                         fontWeight: '600',
                         fill: 0xFFFFFF
                     });
-                    textureText.resolution = Math.max(2, window.devicePixelRatio || 1);
+                    textureText.resolution = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
 
                     const tPadX = 6;
                     const tHeight = 17;
@@ -2297,21 +2361,18 @@ addInstrumentToUI(id, name, color) {
                     textureText.y = (tHeight - textureText.height) / 2;
                     textureContainer.addChild(textureText);
 
-                    // Размещаем непосредственно над плашкой названия группы
                     textureContainer.x = firstNoteX;
                     textureContainer.y = Math.max(2, badgeY - tHeight - 3);
 
                     textureContainer.on('pointerover', () => this.revealGroupUI(group.id, 3000));
 
-                    this.notesLayer.addChild(textureContainer);
+                    this.dynamicUiSubLayer.addChild(textureContainer);
                     this._groupPixiOverlays[group.id].push(textureContainer);
                 }
-				
-                    });
-		}
+            });
+        }
 
-
-        // 5. HTML-карточки гармонического анализа групп (исчезающие, с удержанием при наведении)
+        // 5. HTML-карточки гармонического анализа групп
         const container = document.getElementById('editor-container');
         let analysisBoxContainer = document.getElementById('group-analysis-boxes');
         if (container && !analysisBoxContainer) {
@@ -2325,9 +2386,10 @@ addInstrumentToUI(id, name, color) {
         }
 
         if (this.groups && this.groups.length > 0 && analysisBoxContainer) {
+            const activeTrackNotesSet = new Set(activeNotes);
+
             this.groups.forEach(group => {
-                const activeTrackNotes = this.tracks[this.activeTrack] || [];
-                const validNotes = group.notes.filter(n => activeTrackNotes.includes(n));
+                const validNotes = group.notes.filter(n => activeTrackNotesSet.has(n));
                 if (validNotes.length === 0) return;
 
                 if (group.analysisRoot === undefined && this.harmonyAnalyzer) {
@@ -2355,7 +2417,6 @@ addInstrumentToUI(id, name, color) {
                 boxEl.style.left = `${Math.max(4, leftPx)}px`;
                 boxEl.style.top = `${topPx}px`;
 
-                // При наведении или взаимодействии с селекторами тона/лада удерживаем подписи открытыми
                 boxEl.addEventListener('mouseenter', () => this.revealGroupUI(group.id, 3500));
                 boxEl.addEventListener('mousemove', () => this.revealGroupUI(group.id, 3500));
 
@@ -2393,11 +2454,9 @@ addInstrumentToUI(id, name, color) {
             });
         }
     }
-	
-	/**
+
+    /**
      * Пересобирает быстрый индекс нот по шагам времени: Map<step, Array<{ trackKey, note }>>.
-     * Вызывается автоматически при любом изменении нот (в renderNotes),
-     * обеспечивая мгновенную выборку O(1) в аудио-потоке даже на 10 000+ нот.
      */
     rebuildPlaybackIndex() {
         if (!this._stepNotesIndex) this._stepNotesIndex = new Map();
@@ -2406,8 +2465,6 @@ addInstrumentToUI(id, name, color) {
         const trackKeys = Object.keys(this.tracks || {});
         for (let t = 0; t < trackKeys.length; t++) {
             const trackKey = trackKeys[t];
-            // В режиме диктанта не озвучиваем скрытый эталон, пока идет запись, если он замьючен,
-            // но индекс строим для всех треков — фильтрация Mute идет мгновенно при триггере
             const notes = this.tracks[trackKey];
             if (!notes || notes.length === 0) continue;
 
@@ -2425,8 +2482,7 @@ addInstrumentToUI(id, name, color) {
     }
 
     /**
-     * Возвращает закэшированную WebGL-текстуру для текста подписи ноты,
-     * чтобы не создавать сотни тяжелых Canvas-текстур PIXI.Text при каждом перерисовывании.
+     * Возвращает закэшированную WebGL-текстуру для текста подписи ноты
      */
     getCachedLabelTexture(labelStr, fontSize) {
         if (!this._labelTextureCache) this._labelTextureCache = new Map();
@@ -2443,9 +2499,9 @@ addInstrumentToUI(id, name, color) {
                 lineJoin: 'round',
                 align: 'left'
             });
-            tempText.resolution = Math.max(2, window.devicePixelRatio || 1);
+            tempText.resolution = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
             const texture = this.app.renderer.generateTexture(tempText);
-            tempText.destroy(); // Удаляем временный Canvas, оставляя только быструю GPU-текстуру
+            tempText.destroy();
             this._labelTextureCache.set(key, texture);
         }
 
@@ -2486,7 +2542,7 @@ addInstrumentToUI(id, name, color) {
             velBtn.onclick = () => {
                 this.isVelocityMode = !this.isVelocityMode;
                 velBtn.classList.toggle('active', this.isVelocityMode);
-                this.renderNotes();
+                this.renderNotes(true);
             };
         }
     }
@@ -2513,18 +2569,17 @@ addInstrumentToUI(id, name, color) {
             }
         }
 
-        this.renderNotes();
+        this.renderNotes(true);
     }
 
     getNoteLabelText(pitch) {
         if (this.noteLabelMode === 0) return '';
 
-        // Если активна дорожка ударных — выводим короткое имя барабана вместо названия ноты
         if (this.instrumentEngine && this.instrumentEngine.isDrumTrack(this.activeTrack)) {
             const inst = this.instrumentTypes[this.activeTrack];
             const kit = this.instrumentEngine.getKitDefinition(inst?.timbre);
             const pad = kit?.pads.find(p => p.midi === pitch);
-            if (pad) return pad.name.split(' ')[0]; // Например: "Kick", "Snare", "808", "Trap"
+            if (pad) return pad.name.split(' ')[0];
         }
 
         const index = pitch % 12;
@@ -2604,7 +2659,7 @@ addInstrumentToUI(id, name, color) {
             }
         }
     }
-	
+
     initHoverTooltip() {
         let tooltip = document.getElementById('note-hover-tooltip');
         if (!tooltip) {
@@ -2948,7 +3003,7 @@ addInstrumentToUI(id, name, color) {
         if (this.instrumentEngine && this.instrumentEngine.isDrumTrack(trackId)) {
             menu.appendChild(createItem('Окно драм-машины', '🥁', () => this.drumMachine?.openForTrack(trackId)));
         }
-		
+
         menu.appendChild(createItem('VST-плагин', '🔌', () => {}, true, 'Скоро'));
         menu.appendChild(createItem('MIDI клавиатура', '⌨️', () => {}, true, 'Скоро'));
 
@@ -2984,7 +3039,6 @@ addInstrumentToUI(id, name, color) {
 
         this.groups.push(newGroup);
         this.selectedNotes.clear();
-        this.saveState();
         this.revealGroupUI(newGroup.id, 3500);
         this.renderNotes();
     }
@@ -3050,15 +3104,15 @@ addInstrumentToUI(id, name, color) {
 
             const newName = input.value.trim();
             if (newName && newName !== group.name) {
-                group.name = newName;
                 if (typeof this.saveState === 'function') {
                     this.saveState();
                 }
+                group.name = newName;
             }
 
             cleanup();
             this.revealGroupUI(group.id, 3000);
-            this.renderNotes();
+            this.renderNotes(true);
         };
 
         const cleanup = () => {
@@ -3150,11 +3204,22 @@ addInstrumentToUI(id, name, color) {
             volume: sourceInst.volume ?? 100,
             muted: sourceInst.muted ?? false,
             timbre: sourceInst.timbre || 'piano',
+            samplerSourceId: sourceInst.samplerSourceId,
+            samplerRootMidi: sourceInst.samplerRootMidi,
             fx: sourceInst.fx ? JSON.parse(JSON.stringify(sourceInst.fx)) : undefined,
             drumParams: sourceInst.drumParams ? JSON.parse(JSON.stringify(sourceInst.drumParams)) : undefined
         };
 
         this.tracks[newId] = clonedNotes;
+
+        // Если дублируем дорожку Audio — копируем и её аудиоклипы (ссылки на буфер без дублирования самого звука в ОЗУ!)
+        if (this.audioSampleManager && this.audioSampleManager.clipsByTrack[sourceTrackId]) {
+            this.audioSampleManager.clipsByTrack[newId] = this.audioSampleManager.clipsByTrack[sourceTrackId].map(c => ({
+                ...c,
+                id: 'clip_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+                trackId: newId
+            }));
+        }
 
         this.addInstrumentToUI(newId, newName, newColor);
         this.selectTrack(newId);
@@ -3172,7 +3237,7 @@ addInstrumentToUI(id, name, color) {
 
         const noteCount = (this.tracks[trackId] || []).length;
         const confirmMessage = noteCount > 0
-            ? `Вы уверены, что хотите удалить "${inst.name}"?\nЭто действие нельзя отменить! В треке содержится нот: ${noteCount}.`
+            ? `Вы уверены, что хотите удалить "${inst.name}"?\nВ треке содержится нот: ${noteCount}.`
             : `Вы уверены, что хотите удалить "${inst.name}"?`;
 
         if (confirm(confirmMessage)) {
@@ -3180,8 +3245,15 @@ addInstrumentToUI(id, name, color) {
 
             delete this.instrumentTypes[trackId];
             delete this.tracks[trackId];
-			
-			if (this.audioSampleManager) this.audioSampleManager.clipsByTrack = {};
+
+            // Удаляем аудиоклипы ТОЛЬКО удаляемой дорожки и выгружаем её WebAudio-цепочку из памяти!
+            if (this.audioSampleManager) {
+                delete this.audioSampleManager.clipsByTrack[trackId];
+                this.audioSampleManager.pruneUnusedSources();
+            }
+            if (this.instrumentEngine) {
+                this.instrumentEngine.disposeTrackChain(trackId);
+            }
 
             const itemEl = document.querySelector(`.inst-item[data-type="${trackId}"]`);
             if (itemEl) itemEl.remove();
@@ -3193,11 +3265,10 @@ addInstrumentToUI(id, name, color) {
                 this.renderNotes();
             }
         }
-		
     }
 }
 
-// --- АВТОМАТИЧЕСКАЯ СИНХРОНИЗАЦИЯ ТЕМБРОВ И ЭФФЕКТОВ ДОРОЖЕК С MUSICXML ---
+// --- АВТОМАТИЧЕСКАЯ СИНХРОНИЗАЦИЯ ТЕМБРОВ, АУДИОКЛИПОВ И ЭФФЕКТОВ ДОРОЖЕК С MUSICXML ---
 (function installMusicXMLTrackFxBridge() {
     if (typeof window.buildMusicXMLString === 'function' && !window._amadeusXmlWrapped) {
         window._amadeusXmlWrapped = true;
@@ -3228,8 +3299,7 @@ addInstrumentToUI(id, name, color) {
                 });
 
                 const audioMeta = editor.audioSampleManager ? editor.audioSampleManager.serializeForProjectMeta() : null;
-				const encodedMeta = encodeURIComponent(JSON.stringify({ slotBase: 32, tracksMeta, audioMeta }));
-                // Стандартный тег MusicXML <identification><miscellaneous>, игнорируемый сторонними нотными редакторами
+                const encodedMeta = encodeURIComponent(JSON.stringify({ slotBase: 32, tracksMeta, audioMeta }));
                 const metaTag = `\n  <identification>\n    <miscellaneous>\n      <miscellaneous-field name="amadeus-daw-fx">${encodedMeta}</miscellaneous-field>\n    </miscellaneous>\n  </identification>`;
 
                 if (xml.includes('<part-list>')) {
@@ -3247,19 +3317,26 @@ addInstrumentToUI(id, name, color) {
         const origImport = window.importMusicXML;
 
         window.importMusicXML = function(xmlText, editor) {
+            // Перед импортом нового файла полностью освобождаем старые WebAudio-цепочки и клипы из ОЗУ
+            if (editor && editor.instrumentEngine) {
+                editor.instrumentEngine.disposeAllTrackChains();
+            }
+            if (editor && editor.audioSampleManager) {
+                editor.audioSampleManager.clearAllTracksAudio();
+            }
+
             const result = origImport(xmlText, editor);
             if (!xmlText || !editor) return result;
 
             try {
                 const match = xmlText.match(/<miscellaneous-field name="amadeus-daw-fx">([^<]+)<\/miscellaneous-field>/);
                 if (match && match[1]) {
-				
-				const oldToNewMap = {};
+                    const oldToNewMap = {};
                     const parsed = JSON.parse(decodeURIComponent(match[1]));
                     const currentTrackKeys = Object.keys(editor.tracks);
 
                     (parsed.tracksMeta || []).forEach((meta, idx) => {
-						if (meta.id && currentTrackKeys[idx]) oldToNewMap[meta.id] = currentTrackKeys[idx];
+                        if (meta.id && currentTrackKeys[idx]) oldToNewMap[meta.id] = currentTrackKeys[idx];
                         const targetKey = currentTrackKeys[idx];
                         if (!targetKey) return;
 
@@ -3282,16 +3359,16 @@ addInstrumentToUI(id, name, color) {
                             editor.instrumentEngine.applyTrackFxSettings(targetKey);
                         }
                     });
-					
-					if (parsed.audioMeta && editor.audioSampleManager) {
-						editor.audioSampleManager.restoreFromProjectMeta(parsed.audioMeta, oldToNewMap);
-					}				
+
+                    if (parsed.audioMeta && editor.audioSampleManager) {
+                        editor.audioSampleManager.restoreFromProjectMeta(parsed.audioMeta, oldToNewMap);
+                    }
                     editor.renderInitialInstruments();
                     editor.renderNotes();
                 }
             } catch (err) {
                 console.warn('[MusicXML FX] Ошибка чтения метаданных эффектов:', err);
-            }		
+            }
             return result;
         };
     }
