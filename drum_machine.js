@@ -5,6 +5,8 @@
  * - Автоматическая синхронизация сетки на 4 такта с размером (select-time-sig) и длительностью (dur-btn) главного окна
  * - Индивидуальные контроллеры каждого барабана: Pitch, Decay, Echo, Vol + кнопки M / S и предпрослушивание
  * - Автоматическая двусторонняя синхронизация 4-тактового квадрата с началом выбранной дорожки (tracks[trackId])
+ * - Оптимизация CPU/ОЗУ: делегирование событий на сетке (0 лишних замыканий), O(1) кэш ячеек для Playhead
+ *   без холостых querySelectorAll на 60 FPS и rAF-троттлинг обновления холста при кручении Velocity.
  */
 
 class DrumMachineUI {
@@ -15,6 +17,12 @@ class DrumMachineUI {
         this.activeTrackId = null;
         this.windowEl = null;
         this.playheadTimer = null;
+
+        // Кэш DOM-элементов шагов для мгновенного перемещения Playhead без поиска по DOM
+        this._stepCellsByStep = [];
+        this._lastPlayheadStep = -1;
+        this._cachedGridMetrics = null;
+        this._wheelRenderRaf = null;
 
         this.initWindow();
         this.bindMainToolbarSync();
@@ -49,8 +57,6 @@ class DrumMachineUI {
                     <button type="button" id="dm-btn-clear" class="dm-action-btn danger" title="Очистить первые 4 такта ударных">🗑 Очистить</button>
                     <button type="button" id="dm-btn-close" class="dm-close-btn" title="Закрыть окно">&times;</button>
                 </div>
-				
-				
             </div>
 
             <div class="dm-legend-row">
@@ -82,16 +88,69 @@ class DrumMachineUI {
         document.getElementById('dm-btn-copy-bar1').onclick = () => this.copyFirstMeasureToAllFour();
         document.getElementById('dm-btn-clear').onclick = () => this.clearFourMeasures();
         document.getElementById('dm-btn-scroll-c1').onclick = () => this.scrollPianoRollToDrums();
-		document.getElementById('dm-step-div-select').onchange = (e) => {
+        document.getElementById('dm-step-div-select').onchange = (e) => {
             if (!this.activeTrackId) return;
             const inst = this.engine.ensureTrackMeta(this.activeTrackId);
             inst.drumGridDiv = parseInt(e.target.value, 10) || 8;
             this.render();
         };
+
+        // Единое делегирование событий на весь контейнер строк (вместо тысяч замыканий на каждую ячейку!)
+        this.bindDelegatedGridEvents(document.getElementById('dm-rows-container'));
     }
 
     /**
-     * Слушаем переключение размера такта и кнопок длительностей в главном окне DAW,
+     * Делегированная обработка кликов и колеса мыши для всех ячеек шагов сетки
+     */
+    bindDelegatedGridEvents(rowsContainer) {
+        if (!rowsContainer) return;
+
+        rowsContainer.addEventListener('mousedown', async (e) => {
+            if (e.button !== 0) return;
+            const cell = e.target.closest('.dm-step-cell');
+            if (!cell || !this.activeTrackId) return;
+
+            e.preventDefault();
+            await Tone.start();
+
+            const metrics = this._cachedGridMetrics || this.getGridMetrics();
+            const startSlot = parseInt(cell.dataset.start, 10);
+            const midiPitch = parseInt(cell.dataset.midi, 10);
+            const padColor = cell.dataset.color || '#e67e22';
+
+            this.toggleStepNote(midiPitch, startSlot, metrics.stepSlots, cell, padColor);
+        });
+
+        rowsContainer.addEventListener('wheel', (e) => {
+            const cell = e.target.closest('.dm-step-cell');
+            if (!cell || !this.activeTrackId) return;
+
+            const metrics = this._cachedGridMetrics || this.getGridMetrics();
+            const startSlot = parseInt(cell.dataset.start, 10);
+            const midiPitch = parseInt(cell.dataset.midi, 10);
+            const note = this.findStepNote(midiPitch, startSlot, metrics.stepSlots);
+            if (!note) return;
+
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 8 : -8;
+            note.velocity = Math.max(15, Math.min(127, (note.velocity || 100) + delta));
+
+            cell.style.opacity = String(Math.max(0.35, Math.min(1, note.velocity / 127)));
+            const padLabel = cell.dataset.label || '';
+            cell.title = `${padLabel} | Vel: ${Math.round((note.velocity / 127) * 100)}%`;
+
+            // Группируем перерисовку PixiJS-холста в один видеокадр, чтобы не грузить CPU при прокрутке тачпада
+            if (!this._wheelRenderRaf) {
+                this._wheelRenderRaf = requestAnimationFrame(() => {
+                    this._wheelRenderRaf = null;
+                    this.editor.renderNotes();
+                });
+            }
+        }, { passive: false });
+    }
+
+    /**
+     * Слушаем переключение размера такта в главном окне DAW,
      * чтобы таблица драм-машины автоматически обновляла шаг и сетку
      */
     bindMainToolbarSync() {
@@ -105,6 +164,21 @@ class DrumMachineUI {
         let offsetX = 0;
         let offsetY = 0;
 
+        const onMouseMove = (e) => {
+            if (!isDragging) return;
+            const x = Math.max(8, Math.min(window.innerWidth - 120, e.clientX - offsetX));
+            const y = Math.max(8, Math.min(window.innerHeight - 80, e.clientY - offsetY));
+            winEl.style.left = `${x}px`;
+            winEl.style.top = `${y}px`;
+        };
+
+        const onMouseUp = () => {
+            if (!isDragging) return;
+            isDragging = false;
+            window.removeEventListener('mousemove', onMouseMove);
+            window.removeEventListener('mouseup', onMouseUp);
+        };
+
         handleEl.addEventListener('mousedown', (e) => {
             if (e.target.closest('select, button, input')) return;
             isDragging = true;
@@ -114,24 +188,16 @@ class DrumMachineUI {
             winEl.style.transform = 'none';
             winEl.style.left = `${rect.left}px`;
             winEl.style.top = `${rect.top}px`;
-        });
 
-        window.addEventListener('mousemove', (e) => {
-            if (!isDragging) return;
-            const x = Math.max(8, Math.min(window.innerWidth - 120, e.clientX - offsetX));
-            const y = Math.max(8, Math.min(window.innerHeight - 80, e.clientY - offsetY));
-            winEl.style.left = `${x}px`;
-            winEl.style.top = `${y}px`;
-        });
-
-        window.addEventListener('mouseup', () => {
-            isDragging = false;
+            // Подключаем глобальные слушатели мыши ТОЛЬКО на время перетаскивания заголовка!
+            window.addEventListener('mousemove', onMouseMove);
+            window.addEventListener('mouseup', onMouseUp);
         });
     }
 
     // --- РАСЧЕТ СЕТКИ 4-Х ТАКТОВ ИЗ ГЛАВНОГО ОКНА DAW ---
 
-	getGridMetrics() {
+    getGridMetrics() {
         const timeSigVal = document.getElementById('select-time-sig')?.value || '4/4';
         const [beatsStr, beatTypeStr] = timeSigVal.split('/');
         const beats = parseInt(beatsStr, 10) || 4;
@@ -165,11 +231,12 @@ class DrumMachineUI {
             stepLabel
         };
     }
+
     // --- ОТКРЫТИЕ, ЗАКРЫТИЕ И НАВИГАЦИЯ ---
 
     openForTrack(trackId) {
         this.activeTrackId = trackId || this.editor.activeTrack;
-        const inst = this.engine.ensureTrackMeta(this.activeTrackId);
+        this.engine.ensureTrackMeta(this.activeTrackId);
 
         // Если окно открыли для дорожки, где еще стояло пианино — переключаем её на Rock Drums по умолчанию
         if (!this.engine.isDrumTrack(this.activeTrackId)) {
@@ -190,6 +257,9 @@ class DrumMachineUI {
         this.isOpen = false;
         if (this.windowEl) this.windowEl.style.display = 'none';
         this.stopPlayheadLoop();
+        // Освобождаем ссылки на DOM-ячейки при закрытии окна для экономии ОЗУ
+        this._stepCellsByStep = [];
+        this._lastPlayheadStep = -1;
     }
 
     scrollPianoRollToDrums() {
@@ -207,18 +277,17 @@ class DrumMachineUI {
     // --- ОСНОВНОЙ РЕНДЕР ТАБЛИЦЫ УДАРНЫХ (СНИЗУ ВВЕРХ ОТ C1) ---
 
     render() {
-
         if (!this.isOpen || !this.activeTrackId) return;
 
         const inst = this.engine.ensureTrackMeta(this.activeTrackId);
         const kit = this.engine.getKitDefinition(inst.timbre);
         const metrics = this.getGridMetrics();
-		
-		const stepDivSelect = document.getElementById('dm-step-div-select');
+        this._cachedGridMetrics = metrics;
+
+        const stepDivSelect = document.getElementById('dm-step-div-select');
         if (stepDivSelect) {
             stepDivSelect.value = String(metrics.gridDiv);
         }
-		
 
         // Заголовок и селектор китов
         const titleEl = document.getElementById('dm-track-title');
@@ -237,39 +306,53 @@ class DrumMachineUI {
 
         // Шапка тактов (Такт 1 .. Такт 4) синхронно с горизонтальным скроллом шагов
         const measuresHdr = document.getElementById('dm-measures-header');
-        let hdrHtml = `<div class="dm-steps-track" style="--dm-total-steps:${metrics.totalSteps};">`;
+        const hdrParts = [`<div class="dm-steps-track" style="--dm-total-steps:${metrics.totalSteps};">`];
         for (let step = 0; step < metrics.totalSteps; step++) {
             const slotPos = step * metrics.stepSlots;
             const isMeasureStart = (slotPos % metrics.slotsPerMeasure === 0);
             const measureNum = Math.floor(slotPos / metrics.slotsPerMeasure) + 1;
             const isBeatStart = (slotPos % metrics.slotsPerBeat === 0);
 
-            hdrHtml += `
-                <div class="dm-hdr-cell ${isMeasureStart ? 'measure-start' : (isBeatStart ? 'beat-start' : '')}" data-step="${step}">
-                    ${isMeasureStart ? `Т.${measureNum}` : (isBeatStart ? '·' : '')}
-                </div>
-            `;
+            hdrParts.push(
+                `<div class="dm-hdr-cell ${isMeasureStart ? 'measure-start' : (isBeatStart ? 'beat-start' : '')}" data-step="${step}">${isMeasureStart ? `Т.${measureNum}` : (isBeatStart ? '·' : '')}</div>`
+            );
         }
-        hdrHtml += `</div>`;
-        measuresHdr.innerHTML = hdrHtml;
+        hdrParts.push(`</div>`);
+        measuresHdr.innerHTML = hdrParts.join('');
+
+        // Предварительно группируем ноты трека по pitch для быстрого поиска O(1) вместо линейного .find() на каждую из 1024 ячеек
+        const trackNotes = this.editor.tracks[this.activeTrackId] || [];
+        const notesByPitch = new Map();
+        for (let i = 0; i < trackNotes.length; i++) {
+            const n = trackNotes[i];
+            if (n.start < metrics.totalSlots4Bars) {
+                let list = notesByPitch.get(n.pitch);
+                if (!list) {
+                    list = [];
+                    notesByPitch.set(n.pitch, list);
+                }
+                list.push(n);
+            }
+        }
 
         // Строки барабанов: СНИЗУ ВВЕРХ (вверху таблицы G1 / slot 7, в самом низу C1 Kick / slot 0, как в Piano Roll!)
         const rowsContainer = document.getElementById('dm-rows-container');
         rowsContainer.innerHTML = '';
+        const fragment = document.createDocumentFragment();
 
-        const trackNotes = this.editor.tracks[this.activeTrackId] || [];
         const padsTopToBottom = [...kit.pads].sort((a, b) => b.midi - a.midi);
 
         padsTopToBottom.forEach(pad => {
             const pCtrl = inst.drumParams[pad.slot] || { pitch: 0, decay: pad.baseDecay || 0.5, echo: 0, volume: 100, muted: false, solo: false };
+            const padNotes = notesByPitch.get(pad.midi) || [];
+            const padLabel = `${pad.note} ${pad.name}`;
 
             const rowEl = document.createElement('div');
             rowEl.className = `dm-row ${pCtrl.muted ? 'is-muted' : ''} ${pCtrl.solo ? 'is-solo' : ''}`;
             rowEl.dataset.midi = pad.midi;
             rowEl.dataset.slot = pad.slot;
 
-            // Левая часть строки: Кнопка прослушивания инструмента + M/S + компактные контроллеры Pitch / Decay / Echo / Vol
-            let stepsHtml = `<div class="dm-steps-track" style="--dm-total-steps:${metrics.totalSteps};">`;
+            const stepParts = [`<div class="dm-steps-track" style="--dm-total-steps:${metrics.totalSteps};">`];
 
             for (let step = 0; step < metrics.totalSteps; step++) {
                 const startSlot = step * metrics.stepSlots;
@@ -280,28 +363,24 @@ class DrumMachineUI {
                 const barIndex = Math.floor(startSlot / metrics.slotsPerMeasure);
                 const altBarClass = (barIndex % 2 === 1) ? 'alt-bar' : '';
 
-                // Проверяем, есть ли нота этого барабана в данном шаге дорожки
-                const foundNote = trackNotes.find(n =>
-                    n.pitch === pad.midi &&
-                    n.start >= startSlot &&
-                    n.start < endSlot
-                );
+                let foundNote = null;
+                for (let k = 0; k < padNotes.length; k++) {
+                    const cand = padNotes[k];
+                    if (cand.start >= startSlot && cand.start < endSlot) {
+                        foundNote = cand;
+                        break;
+                    }
+                }
 
                 const isActive = !!foundNote;
                 const vel = foundNote ? (foundNote.velocity || 100) : 100;
                 const alpha = isActive ? Math.max(0.35, Math.min(1, vel / 127)) : 1;
 
-                stepsHtml += `
-                    <div class="dm-step-cell ${altBarClass} ${isMeasureStart ? 'measure-start' : (isBeatStart ? 'beat-start' : '')} ${isActive ? 'active' : ''}"
-                         data-step="${step}"
-                         data-start="${startSlot}"
-                         data-midi="${pad.midi}"
-                         title="${pad.note} ${pad.name} | Шаг ${step + 1} | Vel: ${Math.round((vel / 127) * 100)}%"
-                         style="${isActive ? `--pad-color:${pad.color}; opacity:${alpha};` : `--pad-color:${pad.color};`}">
-                    </div>
-                `;
+                stepParts.push(
+                    `<div class="dm-step-cell ${altBarClass} ${isMeasureStart ? 'measure-start' : (isBeatStart ? 'beat-start' : '')} ${isActive ? 'active' : ''}" data-step="${step}" data-start="${startSlot}" data-midi="${pad.midi}" data-color="${pad.color}" data-label="${padLabel}" title="${padLabel} | Шаг ${step + 1} | Vel: ${Math.round((vel / 127) * 100)}%" style="${isActive ? `--pad-color:${pad.color}; opacity:${alpha};` : `--pad-color:${pad.color};`}"></div>`
+                );
             }
-            stepsHtml += `</div>`;
+            stepParts.push(`</div>`);
 
             rowEl.innerHTML = `
                 <div class="dm-pad-controls">
@@ -331,7 +410,7 @@ class DrumMachineUI {
                     </div>
                 </div>
                 <div class="dm-steps-scroll-cell">
-                    ${stepsHtml}
+                    ${stepParts.join('')}
                 </div>
             `;
 
@@ -341,17 +420,22 @@ class DrumMachineUI {
                 this.engine.triggerDrumPadByMidi(this.activeTrackId, pad.midi, undefined, 0.9);
             };
 
-            // Mute / Solo пэда
-            rowEl.querySelector('.mute-btn').onclick = () => {
+            // Mute / Solo пэда (точечное переключение классов без пересборки всего DOM таблицы!)
+            const muteBtn = rowEl.querySelector('.mute-btn');
+            const soloBtn = rowEl.querySelector('.solo-btn');
+
+            muteBtn.onclick = () => {
                 pCtrl.muted = !pCtrl.muted;
-                this.render();
+                muteBtn.classList.toggle('active', pCtrl.muted);
+                rowEl.classList.toggle('is-muted', pCtrl.muted);
             };
-            rowEl.querySelector('.solo-btn').onclick = () => {
+            soloBtn.onclick = () => {
                 pCtrl.solo = !pCtrl.solo;
-                this.render();
+                soloBtn.classList.toggle('active', pCtrl.solo);
+                rowEl.classList.toggle('is-solo', pCtrl.solo);
             };
 
-            // Слайдеры Pitch, Decay, Echo (при отпускании проигрывают короткое превью измененного барабана)
+            // Слайдеры Pitch, Decay, Echo
             rowEl.querySelectorAll('.dm-param-slider').forEach(slider => {
                 slider.oninput = (e) => {
                     const param = e.target.dataset.param;
@@ -363,36 +447,29 @@ class DrumMachineUI {
                 };
             });
 
-            // Клики и колесико мыши по шагам сетки
-            rowEl.querySelectorAll('.dm-step-cell').forEach(cell => {
-                cell.addEventListener('mousedown', async (e) => {
-                    if (e.button !== 0) return;
-                    e.preventDefault();
-                    await Tone.start();
-
-                    const startSlot = parseInt(cell.dataset.start, 10);
-                    this.toggleStepNote(pad.midi, startSlot, metrics.stepSlots, cell, pad.color);
-                });
-
-                cell.addEventListener('wheel', (e) => {
-                    const startSlot = parseInt(cell.dataset.start, 10);
-                    const note = this.findStepNote(pad.midi, startSlot, metrics.stepSlots);
-                    if (!note) return;
-
-                    e.preventDefault();
-                    const delta = e.deltaY < 0 ? 8 : -8;
-                    note.velocity = Math.max(15, Math.min(127, (note.velocity || 100) + delta));
-
-                    cell.style.opacity = String(Math.max(0.35, Math.min(1, note.velocity / 127)));
-                    cell.title = `${pad.note} ${pad.name} | Vel: ${Math.round((note.velocity / 127) * 100)}%`;
-                    this.editor.renderNotes();
-                }, { passive: false });
-            });
-
-            rowsContainer.appendChild(rowEl);
+            fragment.appendChild(rowEl);
         });
 
+        rowsContainer.appendChild(fragment);
+
+        // Индексируем DOM-ячейки по номеру шага один раз для O(1) подсветки Playhead
+        this._rebuildPlayheadStepCache(metrics.totalSteps);
         this.syncHorizontalScrolls();
+    }
+
+    _rebuildPlayheadStepCache(totalSteps) {
+        this._stepCellsByStep = Array.from({ length: totalSteps }, () => []);
+        this._lastPlayheadStep = -1;
+
+        if (!this.windowEl) return;
+        const allStepEls = this.windowEl.querySelectorAll('[data-step]');
+        for (let i = 0; i < allStepEls.length; i++) {
+            const el = allStepEls[i];
+            const s = parseInt(el.dataset.step, 10);
+            if (s >= 0 && s < totalSteps) {
+                this._stepCellsByStep[s].push(el);
+            }
+        }
     }
 
     /**
@@ -408,9 +485,11 @@ class DrumMachineUI {
             if (isSyncing) return;
             isSyncing = true;
             hdrEl.scrollLeft = scrollLeft;
-            scrollCells.forEach(c => {
-                if (c.scrollLeft !== scrollLeft) c.scrollLeft = scrollLeft;
-            });
+            for (let i = 0; i < scrollCells.length; i++) {
+                if (scrollCells[i].scrollLeft !== scrollLeft) {
+                    scrollCells[i].scrollLeft = scrollLeft;
+                }
+            }
             isSyncing = false;
         };
 
@@ -470,7 +549,7 @@ class DrumMachineUI {
      */
     copyFirstMeasureToAllFour() {
         if (!this.activeTrackId) return;
-        const metrics = this.getGridMetrics();
+        const metrics = this._cachedGridMetrics || this.getGridMetrics();
         const barSlots = metrics.slotsPerMeasure;
         const total4Bars = metrics.totalSlots4Bars;
 
@@ -481,7 +560,6 @@ class DrumMachineUI {
 
         this.editor.saveState();
 
-        // Оставляем 1-й такт и всё, что идет ПОСЛЕ 4-го такта; такты 2, 3, 4 заполняем копией 1-го такта
         const keptNotes = allNotes.filter(n => n.start < barSlots || n.start >= total4Bars);
 
         for (let bar = 1; bar < 4; bar++) {
@@ -504,10 +582,9 @@ class DrumMachineUI {
 
     clearFourMeasures() {
         if (!this.activeTrackId) return;
-        const metrics = this.getGridMetrics();
+        const metrics = this._cachedGridMetrics || this.getGridMetrics();
         this.editor.saveState();
 
-        // Очищаем только квадрат первых 4-х тактов в начале дорожки
         const allNotes = this.editor.tracks[this.activeTrackId] || [];
         this.editor.tracks[this.activeTrackId] = allNotes.filter(n => n.start >= metrics.totalSlots4Bars);
 
@@ -515,25 +592,38 @@ class DrumMachineUI {
         this.render();
     }
 
-    // --- ИНДИКАЦИЯ БЕГУЩЕГО PLAYHEAD ВО ВРЕМЯ ИГРЫ ---
+    // --- ИНДИКАЦИЯ БЕГУЩЕГО PLAYHEAD ВО ВРЕМЯ ИГРЫ (0% CPU ПРИ ПАУЗЕ И МЕЖДУ ДОЛЯМИ!) ---
 
     startPlayheadLoop() {
         this.stopPlayheadLoop();
         const update = () => {
             if (!this.isOpen) return;
-            const metrics = this.getGridMetrics();
-            const isPlaying = this.editor.isPlaying;
-            const currentSlotInLoop = this.editor.currentStep % metrics.totalSlots4Bars;
-            const activeStep = isPlaying ? Math.floor(currentSlotInLoop / metrics.stepSlots) : -1;
 
-            this.windowEl.querySelectorAll('.dm-hdr-cell.playing, .dm-step-cell.playing').forEach(el => {
-                el.classList.remove('playing');
-            });
+            const metrics = this._cachedGridMetrics;
+            let activeStep = -1;
 
-            if (activeStep >= 0) {
-                this.windowEl.querySelectorAll(`[data-step="${activeStep}"]`).forEach(el => {
-                    el.classList.add('playing');
-                });
+            if (metrics && this.editor.isPlaying) {
+                const currentSlotInLoop = this.editor.currentStep % metrics.totalSlots4Bars;
+                activeStep = Math.floor(currentSlotInLoop / metrics.stepSlots);
+            }
+
+            // Трогаем DOM ТОЛЬКО тогда, когда шаг реально сменился!
+            if (activeStep !== this._lastPlayheadStep) {
+                if (this._lastPlayheadStep >= 0 && this._stepCellsByStep[this._lastPlayheadStep]) {
+                    const prevEls = this._stepCellsByStep[this._lastPlayheadStep];
+                    for (let i = 0; i < prevEls.length; i++) {
+                        prevEls[i].classList.remove('playing');
+                    }
+                }
+
+                if (activeStep >= 0 && this._stepCellsByStep[activeStep]) {
+                    const nextEls = this._stepCellsByStep[activeStep];
+                    for (let i = 0; i < nextEls.length; i++) {
+                        nextEls[i].classList.add('playing');
+                    }
+                }
+
+                this._lastPlayheadStep = activeStep;
             }
 
             this.playheadTimer = requestAnimationFrame(update);
