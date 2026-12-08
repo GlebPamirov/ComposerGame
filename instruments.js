@@ -4,6 +4,8 @@
  * - 0 автозапусков AudioContext до первого жеста пользователя
  * - Точная передача времени планировщика (schedTime) без предупреждений Debug.ts:95
  * - Smart Dynamic FX Bypass + общие студийные Send-шины Reverb и Delay
+ * - Экономия ОЗУ: автоочистка сырых ArrayBuffer после декодирования, ленивое создание синтов строго под тембр дорожки
+ *   и полное уничтожение (dispose) WebAudio-цепочек при удалении треков или смене проекта
  * - Полный безворклетный Offline-рендеринг всех тембров и 14 эффектов в MP3
  */
 
@@ -101,7 +103,7 @@ const DRUM_KITS_DEFINITION = {
 class InstrumentEngine {
     constructor(editor) {
         this.editor = editor;
-        this.rawArrayBuffers = new Map();   // url -> ArrayBuffer (скачивается по сети без касания AudioContext)
+        this.rawArrayBuffers = new Map();   // url -> ArrayBuffer (временный буфер до декодирования, затем сразу очищается!)
         this.sampleBuffers = new Map();     // url -> Tone.ToneAudioBuffer
         this.pianoBuffers = {};             // noteKey -> Tone.ToneAudioBuffer
         this.pianoBuffersReady = false;
@@ -143,8 +145,8 @@ class InstrumentEngine {
         });
         this.sharedDelayBus.connect(this.masterComp);
 
-        const delayToRev = new Tone.Gain(0.22).connect(this.sharedReverbBus);
-        this.sharedDelayBus.connect(delayToRev);
+        this.delayToRevGain = new Tone.Gain(0.22).connect(this.sharedReverbBus);
+        this.sharedDelayBus.connect(this.delayToRevGain);
 
         this.sharedPadEchoBus = new Tone.FeedbackDelay({
             delayTime: '8n',
@@ -205,6 +207,73 @@ class InstrumentEngine {
         this.trackAudioNodes.forEach(chain => {
             if (chain && typeof chain.syncModulators === 'function') {
                 chain.syncModulators(schedTime);
+            }
+        });
+    }
+
+    // --- ОСВОБОЖДЕНИЕ ПАМЯТИ И WEBAUDIO-УЗЛОВ ПРИ УДАЛЕНИИ ТРЕКОВ / СМЕНЕ ПРОЕКТА ---
+
+    _disposeDrumPool(chain) {
+        if (!chain || !chain.drumSynthPool) return;
+        Object.values(chain.drumSynthPool).forEach(synth => {
+            try { if (synth) synth.dispose(); } catch (e) {}
+        });
+        chain.drumSynthPool = null;
+    }
+
+    _disposePianoSampler(chain) {
+        if (!chain || !chain.pianoSampler) return;
+        try { chain.pianoSampler.dispose(); } catch (e) {}
+        chain.pianoSampler = null;
+        chain.samplerReady = false;
+    }
+
+    /**
+     * Полностью уничтожает аудио-цепочку конкретной дорожки и освобождает все её LFO, эффекты и синтезаторы из ОЗУ
+     */
+    disposeTrackChain(trackId) {
+        const chain = this.trackAudioNodes.get(trackId);
+        if (!chain) return;
+
+        this._disposePianoSampler(chain);
+        this._disposeDrumPool(chain);
+
+        if (chain.nodes) {
+            Object.values(chain.nodes).forEach(node => {
+                if (!node) return;
+                try { if (typeof node.stop === 'function' && node.state === 'started') node.stop(); } catch (e) {}
+                try { if (typeof node.dispose === 'function') node.dispose(); } catch (e) {}
+            });
+            chain.nodes = {};
+        }
+
+        ['input', 'postFxBus', 'dryGain', 'reverbSend', 'delaySend'].forEach(key => {
+            if (chain[key]) {
+                try { chain[key].dispose(); } catch (e) {}
+                chain[key] = null;
+            }
+        });
+
+        this.trackAudioNodes.delete(trackId);
+    }
+
+    /**
+     * Удаляет цепочки всех дорожек (при полной очистке проекта или перед загрузкой нового файла)
+     */
+    disposeAllTrackChains() {
+        Array.from(this.trackAudioNodes.keys()).forEach(trackId => {
+            this.disposeTrackChain(trackId);
+        });
+    }
+
+    /**
+     * Оставляет в памяти только цепочки реально существующих дорожек в editor.tracks
+     */
+    pruneOrphanedTrackChains() {
+        const activeIds = new Set(Object.keys(this.editor.tracks || {}));
+        Array.from(this.trackAudioNodes.keys()).forEach(trackId => {
+            if (!activeIds.has(trackId)) {
+                this.disposeTrackChain(trackId);
             }
         });
     }
@@ -291,6 +360,12 @@ class InstrumentEngine {
             this.preloadDrumKit(newTimbreId).then(() => this.decodeAllPendingBuffers());
         }
 
+        // Если аудио-цепочка уже создана — подгружаем нужный генератор звука и выгружаем лишний из ОЗУ
+        const existingChain = this.trackAudioNodes.get(trackId);
+        if (existingChain) {
+            this._syncChainGeneratorsForTimbre(trackId, existingChain);
+        }
+
         const card = document.querySelector(`.inst-item[data-type="${trackId}"]`);
         if (card) {
             const timbreBtn = card.querySelector('.inst-timbre-btn');
@@ -347,6 +422,52 @@ class InstrumentEngine {
         return curve;
     }
 
+    // --- ЛЕНИВАЯ ИНИЦИАЛИЗАЦИЯ СИНТЕЗАТОРОВ СТРОГО ПОД ТЕМБР ДОРОЖКИ ---
+
+    _syncChainGeneratorsForTimbre(trackId, chainObj) {
+        if (!chainObj || !chainObj.input) return;
+        const inst = this.ensureTrackMeta(trackId);
+        const isDrum = this.isDrumTrack(trackId);
+        const isPiano = (!isDrum && inst.timbre !== 'audio' && inst.timbre !== 'sampler');
+
+        if (isPiano) {
+            // Для Piano освобождаем пул барабанных синтов (если был) и создаем сэмплер рояля
+            this._disposeDrumPool(chainObj);
+            if (!chainObj.pianoSampler) {
+                if (this.pianoBuffersReady) {
+                    chainObj.pianoSampler = new Tone.Sampler().connect(chainObj.input);
+                    this._populateSamplerWithCachedPiano(chainObj);
+                } else {
+                    chainObj.pianoSampler = new Tone.Sampler({
+                        urls: PIANO_SAMPLE_URLS,
+                        baseUrl: PIANO_SAMPLES_BASE,
+                        onload: () => { chainObj.samplerReady = true; }
+                    }).connect(chainObj.input);
+                }
+            } else if (!chainObj.samplerReady && this.pianoBuffersReady) {
+                this._populateSamplerWithCachedPiano(chainObj);
+            }
+        } else if (isDrum) {
+            // Для Drums освобождаем рояль и лениво создаем пул синтезаторов только для тех режимов, которые реально нужны
+            this._disposePianoSampler(chainObj);
+            if (!chainObj.drumSynthPool) {
+                chainObj.drumSynthPool = {
+                    kick808: new Tone.MembraneSynth({ pitchDecay: 0.08, octaves: 5.5, oscillator: { type: 'sine' } }).connect(chainObj.input),
+                    kickFm:  new Tone.MembraneSynth({ pitchDecay: 0.04, octaves: 6.5, oscillator: { type: 'sine' } }).connect(chainObj.input),
+                    zap:     new Tone.MembraneSynth({ pitchDecay: 0.18, octaves: 8, oscillator: { type: 'triangle' } }).connect(chainObj.input),
+                    noise:   new Tone.NoiseSynth({ noise: { type: 'white' } }).connect(chainObj.input),
+                    metal:   new Tone.MetalSynth({ harmonicity: 3.1, modulationIndex: 24, resonance: 3500, octaves: 1.2 }).connect(chainObj.input),
+                    bell:    new Tone.MetalSynth({ harmonicity: 5.1, modulationIndex: 12, resonance: 3500, octaves: 1.2 }).connect(chainObj.input),
+                    wood:    new Tone.Synth({ oscillator: { type: 'sine' } }).connect(chainObj.input)
+                };
+            }
+        } else {
+            // Для Audio и Sampler (нативные WebAudio BufferSource) не тратим ОЗУ ни на рояль, ни на драм-синты!
+            this._disposePianoSampler(chainObj);
+            this._disposeDrumPool(chainObj);
+        }
+    }
+
     // --- ЛЕНИВАЯ ЦЕПОЧКА ДОРОЖКИ (SMART DYNAMIC BYPASS) ---
 
     getOrCreateTrackChain(trackId, schedTime) {
@@ -365,27 +486,15 @@ class InstrumentEngine {
             postFxBus.connect(reverbSend);
             postFxBus.connect(delaySend);
 
-            const pianoSampler = new Tone.Sampler().connect(inputGain);
-
-            const drumSynthPool = {
-                kick808: new Tone.MembraneSynth({ pitchDecay: 0.08, octaves: 5.5, oscillator: { type: 'sine' } }).connect(inputGain),
-                kickFm:  new Tone.MembraneSynth({ pitchDecay: 0.04, octaves: 6.5, oscillator: { type: 'sine' } }).connect(inputGain),
-                zap:     new Tone.MembraneSynth({ pitchDecay: 0.18, octaves: 8, oscillator: { type: 'triangle' } }).connect(inputGain),
-                noise:   new Tone.NoiseSynth({ noise: { type: 'white' } }).connect(inputGain),
-                metal:   new Tone.MetalSynth({ harmonicity: 3.1, modulationIndex: 24, resonance: 3500, octaves: 1.2 }).connect(inputGain),
-                bell:    new Tone.MetalSynth({ harmonicity: 5.1, modulationIndex: 12, resonance: 3500, octaves: 1.2 }).connect(inputGain),
-                wood:    new Tone.Synth({ oscillator: { type: 'sine' } }).connect(inputGain)
-            };
-
             const chainObj = {
                 input: inputGain,
                 postFxBus,
                 dryGain,
                 reverbSend,
                 delaySend,
-                pianoSampler,
+                pianoSampler: null,
                 samplerReady: false,
-                drumSynthPool,
+                drumSynthPool: null,
                 nodes: {},
                 activeSignature: '',
                 syncModulators: (tArg) => {
@@ -400,17 +509,7 @@ class InstrumentEngine {
                 }
             };
 
-            if (this.pianoBuffersReady) {
-                this._populateSamplerWithCachedPiano(chainObj);
-            } else {
-                const fallbackSampler = new Tone.Sampler({
-                    urls: PIANO_SAMPLE_URLS,
-                    baseUrl: PIANO_SAMPLES_BASE,
-                    onload: () => { chainObj.samplerReady = true; }
-                }).connect(inputGain);
-                chainObj.pianoSampler.dispose();
-                chainObj.pianoSampler = fallbackSampler;
-            }
+            this._syncChainGeneratorsForTimbre(trackId, chainObj);
 
             this.trackAudioNodes.set(trackId, chainObj);
             this.applyTrackFxSettings(trackId, schedTime);
@@ -569,7 +668,7 @@ class InstrumentEngine {
         chain.syncModulators(schedTime);
     }
 
-    // --- ТИХАЯ ЗАГРУЗКА СЭМПЛОВ БЕЗ БУЖЕНИЯ AUDIOCONTEXT ---
+    // --- ТИХАЯ ЗАГРУЗКА СЭМПЛОВ С НЕМЕДЛЕННОЙ ОЧИСТКОЙ СЫРОГО БУФЕРА ИЗ ОЗУ ---
 
     preloadDrumKit(kitId) {
         const kit = DRUM_KITS_DEFINITION[kitId];
@@ -596,17 +695,21 @@ class InstrumentEngine {
                 return res.arrayBuffer();
             })
             .then(async (arrayBuf) => {
-                this.rawArrayBuffers.set(url, arrayBuf.slice(0));
                 if (Tone.context.state === 'running') {
-                    const decoded = await Tone.context.rawContext.decodeAudioData(arrayBuf.slice(0));
+                    const decoded = await Tone.context.rawContext.decodeAudioData(arrayBuf);
                     const toneBuf = new Tone.ToneAudioBuffer(decoded);
                     this.sampleBuffers.set(url, toneBuf);
+                    // Не храним дубликат сырого MP3 в ОЗУ после декодирования!
+                    this.rawArrayBuffers.delete(url);
                     return toneBuf;
                 }
+                // Откладываем декодирование до первого клика пользователя
+                this.rawArrayBuffers.set(url, arrayBuf);
                 return null;
             })
             .catch(err => {
                 console.warn('[InstrumentEngine] Не удалось загрузить сэмпл:', url, err);
+                this.loadingPromises.delete(url);
                 return null;
             });
 
@@ -622,11 +725,17 @@ class InstrumentEngine {
         for (const [url, rawBuf] of this.rawArrayBuffers.entries()) {
             if (!this.sampleBuffers.has(url)) {
                 tasks.push(
-                    rawCtx.decodeAudioData(rawBuf.slice(0)).then(decoded => {
+                    rawCtx.decodeAudioData(rawBuf).then(decoded => {
                         const toneBuf = new Tone.ToneAudioBuffer(decoded);
                         this.sampleBuffers.set(url, toneBuf);
-                    }).catch(() => {})
+                        // Освобождаем сырой ArrayBuffer из оперативной памяти сразу после распаковки!
+                        this.rawArrayBuffers.delete(url);
+                    }).catch(() => {
+                        this.rawArrayBuffers.delete(url);
+                    })
                 );
+            } else {
+                this.rawArrayBuffers.delete(url);
             }
         }
 
@@ -639,8 +748,10 @@ class InstrumentEngine {
 
         if (Object.keys(this.pianoBuffers).length > 0) {
             this.pianoBuffersReady = true;
-            this.trackAudioNodes.forEach(chain => {
-                if (chain && !chain.samplerReady) this._populateSamplerWithCachedPiano(chain);
+            this.trackAudioNodes.forEach((chain, trackId) => {
+                if (chain && !chain.samplerReady) {
+                    this._syncChainGeneratorsForTimbre(trackId, chain);
+                }
             });
         }
     }
@@ -655,15 +766,17 @@ class InstrumentEngine {
             this.triggerDrumPadByMidi(trackId, midiPitch, time, normalizedVelocity, chain);
             return;
         }
-		
-		const instMeta = this.editor.instrumentTypes[trackId];
+
+        const instMeta = this.editor.instrumentTypes[trackId];
         if (instMeta?.timbre === 'audio') return; // Клипы Audio запускаются своим потоком по Play
         if (instMeta?.timbre === 'sampler' && window.audioSampleManager) {
             window.audioSampleManager.triggerChromaticallyOnSamplerTrack(trackId, midiPitch, durationSec, time, normalizedVelocity, chain);
             return;
         }
 
-        if (!chain.samplerReady && this.pianoBuffersReady) {
+        if (!chain.pianoSampler) {
+            this._syncChainGeneratorsForTimbre(trackId, chain);
+        } else if (!chain.samplerReady && this.pianoBuffersReady) {
             this._populateSamplerWithCachedPiano(chain);
         }
 
@@ -756,6 +869,9 @@ class InstrumentEngine {
             }
         }
 
+        if (!targetChain.drumSynthPool) {
+            this._syncChainGeneratorsForTimbre(trackId, targetChain);
+        }
         const pool = targetChain.drumSynthPool;
         if (!pool) return;
 
@@ -890,6 +1006,7 @@ class InstrumentEngine {
             window.audioSampleManager?.promptAudioFileForTrack(trackId, curCat);
         });
     }
+
     openEffectsPopup(trackId, anchorEl) {
         this.closeActivePopup();
         const inst = this.ensureTrackMeta(trackId);
@@ -928,7 +1045,7 @@ class InstrumentEngine {
                     ${renderRow('Saturation', 'saturation', 0, 100, 1, fx.saturation, '%')}
                     ${renderRow('Overdrive', 'overdrive', 0, 100, 1, fx.overdrive, '%')}
                     ${renderRow('Distortion', 'distortion', 0, 100, 1, fx.distortion, '%')}
-					${renderRow('Bitcrusher', 'bitcrusher', 0, 100, 1, fx.bitcrusher, '%')}
+                    ${renderRow('Bitcrusher', 'bitcrusher', 0, 100, 1, fx.bitcrusher, '%')}
                 </div>
 
                 <div class="inst-fx-col">
@@ -1115,6 +1232,20 @@ class InstrumentEngine {
                 return { input: inputGain, padEchoBus, reverb };
             };
 
+            const rawOfflineCtx = Tone.getContext().rawContext;
+            const cloneBufferForOffline = (srcBuf) => {
+                if (!srcBuf) return null;
+                const cloned = rawOfflineCtx.createBuffer(
+                    srcBuf.numberOfChannels,
+                    srcBuf.length,
+                    srcBuf.sampleRate
+                );
+                for (let ch = 0; ch < srcBuf.numberOfChannels; ch++) {
+                    cloned.copyToChannel(srcBuf.getChannelData(ch), ch);
+                }
+                return cloned;
+            };
+
             const activeTracksSetup = [];
             const reverbReadyPromises = [];
 
@@ -1123,7 +1254,6 @@ class InstrumentEngine {
                 const notes = this.editor.tracks[trackId] || [];
                 const audioClips = window.audioSampleManager?.clipsByTrack?.[trackId] || [];
 
-                // Пропускаем дорожку только если на ней нет ни MIDI-нот, ни аудиоклипов!
                 if (notes.length === 0 && audioClips.length === 0) return;
 
                 const inst = this.ensureTrackMeta(trackId);
@@ -1136,10 +1266,21 @@ class InstrumentEngine {
 
                 let trackSampler = null;
                 if (!this.isDrumTrack(trackId) && inst.timbre !== 'audio' && inst.timbre !== 'sampler') {
-                    trackSampler = new Tone.Sampler({
-                        urls: PIANO_SAMPLE_URLS,
-                        baseUrl: PIANO_SAMPLES_BASE
-                    }).connect(chain.input);
+                    if (this.pianoBuffersReady && Object.keys(this.pianoBuffers).length > 0) {
+                        // Используем уже декодированные в ОЗУ буферы рояля (работает и оффлайн без повторного скачивания!)
+                        trackSampler = new Tone.Sampler().connect(chain.input);
+                        Object.entries(this.pianoBuffers).forEach(([noteKey, toneBuf]) => {
+                            if (toneBuf && toneBuf.loaded) {
+                                const clonedPianoBuf = cloneBufferForOffline(toneBuf.get());
+                                if (clonedPianoBuf) trackSampler.add(noteKey, clonedPianoBuf);
+                            }
+                        });
+                    } else {
+                        trackSampler = new Tone.Sampler({
+                            urls: PIANO_SAMPLE_URLS,
+                            baseUrl: PIANO_SAMPLES_BASE
+                        }).connect(chain.input);
+                    }
                 }
 
                 activeTracksSetup.push({ trackId, inst, notes, audioClips, chain, trackSampler });
@@ -1149,22 +1290,6 @@ class InstrumentEngine {
 
             activeTracksSetup.forEach(({ trackId, inst, notes, audioClips, chain, trackSampler }) => {
                 const trackVolumeFactor = (inst.volume ?? 100) / 100;
-				
-				const rawOfflineCtx = Tone.getContext().rawContext;
-
-                // Безопасное клонирование AudioBuffer в частоту и контекст OfflineAudioContext
-                const cloneBufferForOffline = (srcBuf) => {
-                    if (!srcBuf) return null;
-                    const cloned = rawOfflineCtx.createBuffer(
-                        srcBuf.numberOfChannels,
-                        srcBuf.length,
-                        srcBuf.sampleRate
-                    );
-                    for (let ch = 0; ch < srcBuf.numberOfChannels; ch++) {
-                        cloned.copyToChannel(srcBuf.getChannelData(ch), ch);
-                    }
-                    return cloned;
-                };
 
                 // А) Рендер дорожки AUDIO (все нарезанные и обрезанные аудиоклипы + эффекты дорожки)
                 if (inst.timbre === 'audio') {
@@ -1283,7 +1408,8 @@ class InstrumentEngine {
                         const rawAudioBuffer = cachedToneBuf ? cachedToneBuf.get() : null;
 
                         if (padDef.mode === 'sample' && rawAudioBuffer) {
-                            const source = new Tone.ToneBufferSource(rawAudioBuffer);
+                            const offDrumBuf = cloneBufferForOffline(rawAudioBuffer);
+                            const source = new Tone.ToneBufferSource(offDrumBuf);
                             source.playbackRate.value = (padDef.rateOffset || 1.0) * Math.pow(2, pitchSemi / 12);
 
                             const env = new Tone.AmplitudeEnvelope({ attack: 0.002, decay: decaySec, sustain: 0, release: 0.03 });
@@ -1332,7 +1458,7 @@ class InstrumentEngine {
                                 synth.triggerAttackRelease(baseFreq, decaySec, startTime);
                             } else {
                                 const synth = new Tone.Synth({
-                                    oscillator: { type: 'sine' }, envelope: { attack: 0.002, decay: decaySec, sustain: 0, release: 0.04 }
+                                    oscillator: { type: 'sine' }, envelope: { attack: 0.002, decay: decaySec, release: 0.04 }
                                 }).connect(voiceGain);
                                 if (echoSendGain) synth.connect(echoSendGain);
                                 synth.triggerAttackRelease(baseFreq, decaySec, startTime);
@@ -1340,7 +1466,6 @@ class InstrumentEngine {
                         }
                     });
                 }
-
             });
 
             transport.start(0);
