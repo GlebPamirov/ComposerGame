@@ -3,10 +3,11 @@
  * - Поддержка загрузки MP3 / WAV через проводник (при выборе тембра Audio) и Drag & Drop в окно секвенсора
  * - Отрисовка гребёнки волн (Waveform Comb) в цвет дорожки строго на заднем плане (под нотами Piano Roll)
  * - Плавная (без привязки к сетке) недеструктивная обрезка начала и конца клипа с фиксированным якорем originSlot
+ * - Свободный визуальный перенос клипа по вертикали без изменения высоты тона (pitch)
  * - Разрезание клипа ("Разрезать" в ПКМ и на мини-панели) на 2 независимые части с возможностью полного восстановления краёв
  * - Прохождение звука через всю цепочку из 14 эффектов дорожки (в реальном времени и при экспорте в MP3)
  * - Экономия ОЗУ: бинарные исходники хранятся только в IndexedDB (0 байт base64 в RAM), переиспользование PIXI.Graphics,
- *   кэш GPU-текстур заголовков, Viewport Culling зубцов волны и сборщик неиспользуемых AudioBuffer
+ *   кэш GPU-текстур заголовков, Viewport Culling зубцов волны и безопасный сборщик неиспользуемых AudioBuffer
  * - Архитектурная основа для хроматического инструмента Sampler (транспонирование сэмпла по клавишам Piano Roll)
  */
 
@@ -22,6 +23,9 @@ class AudioSampleManager {
         // Клипы по дорожкам: trackId -> Array<AudioClip>
         // Структура AudioClip: { id, trackId, sourceId, name, originSlot, visualMidi, trimStartSlot, trimEndSlot, gain }
         this.clipsByTrack = {};
+
+        // Защитный набор ID источников на время асинхронного импорта (чтобы pruneUnusedSources их не трогал)
+        this._importingSourceIds = new Set();
 
         // Активные проигрываемые WebAudio-источники (для мгновенной остановки по кнопке Stop)
         this.activePlaybackNodes = new Set();
@@ -83,7 +87,7 @@ class AudioSampleManager {
                 fileName: sourceMeta.fileName || existing?.fileName || 'Sample.mp3',
                 mimeType: sourceMeta.mimeType || existing?.mimeType || 'audio/mpeg',
                 driveFileId: sourceMeta.driveFileId || existing?.driveFileId || '',
-                arrayBuffer: rawArrayBuffer || existing?.arrayBuffer || null
+                arrayBuffer: rawArrayBuffer ? rawArrayBuffer.slice(0) : (existing?.arrayBuffer || null)
             };
             // Поддержка миграции старых записей, если передан base64 без arrayBuffer
             if (!record.arrayBuffer && (legacyBase64 || existing?.base64)) {
@@ -120,10 +124,9 @@ class AudioSampleManager {
     /**
      * Сборщик мусора ОЗУ: выгружает из this.sources тяжелые AudioBuffer тех сэмплов,
      * которые больше не используются ни на одной дорожке и ни в одном из 10 шагов истории Undo!
-     * (Если пользователь загрузит их снова по ID — они мгновенно подтянутся с диска из IndexedDB).
      */
     pruneUnusedSources() {
-        const activeSourceIds = new Set();
+        const activeSourceIds = new Set(this._importingSourceIds);
 
         // 1. Текущие аудиоклипы на дорожках
         Object.values(this.clipsByTrack || {}).forEach(arr => {
@@ -366,6 +369,9 @@ class AudioSampleManager {
     }
 
     async importAudioFileToTrack(file, trackId, startSlot = 0) {
+        const sourceId = 'src_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
+        this._importingSourceIds.add(sourceId);
+
         try {
             if (Tone.context.state !== 'running') {
                 await Tone.start();
@@ -373,18 +379,17 @@ class AudioSampleManager {
             if (this.engine) this.engine.ensureAudioEngineReady();
 
             const arrayBuf = await file.arrayBuffer();
-            const sourceId = 'src_' + Date.now() + '_' + Math.floor(Math.random() * 10000);
             const mimeType = file.type || (file.name.toLowerCase().endsWith('.wav') ? 'audio/wav' : 'audio/mpeg');
 
-            // Сначала записываем чистый бинарный копи-буфер на диск в IndexedDB (без создания огромной строки base64 в RAM!)
+            // 1. Сохраняем независимую копию бинарного буфера на диск в IndexedDB (0 байт base64 в ОЗУ!)
             await this.saveSourceToIDB(
                 { id: sourceId, fileName: file.name, mimeType, driveFileId: '' },
                 arrayBuf.slice(0)
             );
 
-            // Декодируем основной буфер (браузер забирает владение arrayBuf и освобождает сжатый исходник)
+            // 2. Декодируем копию буфера (защита от detached ArrayBuffer)
             const rawCtx = this._getDecodeContext();
-            const audioBuffer = await rawCtx.decodeAudioData(arrayBuf);
+            const audioBuffer = await rawCtx.decodeAudioData(arrayBuf.slice(0));
             const peaks = this.computeWaveformPeaks(audioBuffer, 600);
 
             const sourceObj = {
@@ -397,16 +402,16 @@ class AudioSampleManager {
                 durationSec: audioBuffer.duration
             };
 
-            this.sources.set(sourceId, sourceObj);
-
             const inst = this.engine ? this.engine.ensureTrackMeta(trackId) : this.editor.instrumentTypes[trackId];
 
-            // Задел для инструмента Sampler: если дорожка в режиме 'sampler', привязываем сэмпл к клавишам!
+            // Режим инструмента Sampler: привязываем сэмпл к хроматическим клавишам дорожки
             if ((inst && inst.timbre === 'sampler') || this._pendingBrowseMode === 'sampler') {
                 this._pendingBrowseMode = null;
+                this.sources.set(sourceId, sourceObj);
                 inst.samplerSourceId = sourceId;
                 inst.samplerRootMidi = 60; // C4
                 if (this.engine) this.engine.setTrackTimbre(trackId, 'sampler');
+                this._importingSourceIds.delete(sourceId);
                 this.pruneUnusedSources();
                 this.editor.renderNotes();
                 return;
@@ -430,13 +435,19 @@ class AudioSampleManager {
                 gain: 1.0
             };
 
-            this.editor.saveState();
+            // ВАЖНО: Сначала сохраняем предыдущее состояние для Undo, и ТОЛЬКО ПОТОМ регистрируем буфер и клип,
+            // чтобы сборщик pruneUnusedSources внутри saveState() не удалил только что загруженный звук!
+            this.editor.saveState(true);
+
+            this.sources.set(sourceId, sourceObj);
             this.clipsByTrack[trackId].push(newClip);
             this.selectedClip = newClip;
+            this._importingSourceIds.delete(sourceId);
 
             this.editor.selectTrack(trackId);
             this.editor.renderNotes();
         } catch (err) {
+            this._importingSourceIds.delete(sourceId);
             console.error('[Sampler] Ошибка декодирования аудиофайла:', err);
             alert('Не удалось декодировать аудиофайл. Убедитесь, что это корректный MP3 или WAV.');
         }
@@ -525,7 +536,6 @@ class AudioSampleManager {
         if (!this.editor.app || !this.editor.app.renderer) return null;
         if (!this._titleTextureCache.has(titleStr)) {
             if (this._titleTextureCache.size > 60) {
-                // Ограничиваем размер кэша текстур заголовков
                 const oldestKey = this._titleTextureCache.keys().next().value;
                 const oldTex = this._titleTextureCache.get(oldestKey);
                 if (oldTex) oldTex.destroy(true);
@@ -537,7 +547,7 @@ class AudioSampleManager {
                 fontWeight: 'bold',
                 fill: 0xFFFFFF
             });
-            tempText.resolution = Math.max(2, window.devicePixelRatio || 1);
+            tempText.resolution = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
             const tex = this.editor.app.renderer.generateTexture(tempText);
             tempText.destroy();
             this._titleTextureCache.set(titleStr, tex);
@@ -557,14 +567,13 @@ class AudioSampleManager {
             this.waveformLayer.addChild(this.waveGraphics, this.titlesSubLayer);
         }
 
-        // Всегда помещаем слой гребёнки на самый задний план (индекс 0 — строго ПОД нотами Piano Roll!)
+        // Всегда удерживаем слой гребёнки на самом заднем плане (индекс 0 — строго ПОД нотами Piano Roll!)
         if (this.waveformLayer.parent !== this.editor.notesLayer) {
             this.editor.notesLayer.addChildAt(this.waveformLayer, 0);
         } else if (this.editor.notesLayer.getChildIndex(this.waveformLayer) !== 0) {
             this.editor.notesLayer.setChildIndex(this.waveformLayer, 0);
         }
 
-        // Очищаем геометрию переиспользуемого PIXI.Graphics и легкие спрайты подписей (сохраняя сами текстуры в кэше!)
         const g = this.waveGraphics;
         g.clear();
 
@@ -575,8 +584,12 @@ class AudioSampleManager {
 
         const cellW = this.editor.config.cellW;
         const editorContainer = document.getElementById('editor-container');
-        const viewLeft = editorContainer ? Math.max(0, editorContainer.scrollLeft - 450) : 0;
-        const viewRight = editorContainer ? (editorContainer.scrollLeft + editorContainer.clientWidth + 450) : Infinity;
+        const viewWidth = (editorContainer && editorContainer.clientWidth > 0)
+            ? editorContainer.clientWidth
+            : (window.innerWidth || 1400);
+        const scrollLeft = editorContainer ? editorContainer.scrollLeft : 0;
+        const viewLeft = Math.max(0, scrollLeft - 450);
+        const viewRight = scrollLeft + viewWidth + 450;
 
         const trackKeys = Object.keys(this.clipsByTrack);
         for (let t = 0; t < trackKeys.length; t++) {
@@ -600,14 +613,13 @@ class AudioSampleManager {
                 const xStart = bounds.visibleStart * cellW;
                 const xEnd = bounds.visibleEnd * cellW;
 
-                // Полностью пропускаем клип, если он целиком за пределами видимого экрана
                 if (xEnd < viewLeft || xStart > viewRight) continue;
 
                 const { bandTopY, bandCenterY, bandHeight } = this.getClipVerticalBounds(clip);
                 const widthPx = Math.max(4, xEnd - xStart);
                 const isSelected = (this.selectedClip === clip && isActiveTrack);
 
-                // 1. Чистая гребёнка волн (отсекаем невидимые зубцы слева и справа по экрану!)
+                // 1. Чистая гребёнка волн (без прямоугольной рамки и фоновой заливки)
                 const stepPx = 4;
                 const barWidth = 2;
                 const fullStartPx = clip.originSlot * cellW;
@@ -637,7 +649,7 @@ class AudioSampleManager {
                     g.endFill();
                 }
 
-                // Центральная осевая нить волны (в пределах видимой области)
+                // Центральная осевая нить волны
                 g.lineStyle(1, trackColor, baseAlpha * 0.4);
                 g.moveTo(Math.max(xStart, viewLeft), bandCenterY);
                 g.lineTo(Math.min(xEnd, viewRight), bandCenterY);
@@ -845,10 +857,8 @@ class AudioSampleManager {
     installEditorHooks() {
         // 1. Встраиваем перерисовку гребёнки волн в renderNotes (всегда под нотами)
         const origRenderNotes = this.editor.renderNotes.bind(this.editor);
-        this.editor.renderNotes = () => {
-            origRenderNotes();
-            this.renderAudioWaveforms();
-
+        this.editor.renderNotes = (skipRebuildIndex) => {
+            // Сначала проверяем, не выходит ли длинный аудиофайл за текущую длину сетки холста
             let maxAudioSlot = 0;
             Object.values(this.clipsByTrack).forEach(arr => {
                 (arr || []).forEach(c => {
@@ -861,6 +871,9 @@ class AudioSampleManager {
                 this.editor.resizeCanvas();
                 this.editor.updateGrid();
             }
+
+            origRenderNotes(skipRebuildIndex);
+            this.renderAudioWaveforms();
         };
 
         // 1.1. Плавная догрузка видимого участка зубцов аудиоволны при скролле длинных треков
@@ -876,10 +889,10 @@ class AudioSampleManager {
             });
         }
 
-        // 2. Встраиваем сохранение/отмену состояния аудиоклипов в Undo / Redo (с автоочисткой выпавших из истории буферов)
+        // 2. Встраиваем сохранение/отмену состояния аудиоклипов в Undo / Redo
         const origSaveState = this.editor.saveState.bind(this.editor);
-        this.editor.saveState = () => {
-            origSaveState();
+        this.editor.saveState = (force) => {
+            origSaveState(force);
             const topState = this.editor.history[this.editor.historyIndex];
             if (topState) {
                 topState.audioClips = JSON.parse(JSON.stringify(this.clipsByTrack || {}));
@@ -1084,7 +1097,7 @@ class AudioSampleManager {
     }
 
     /**
-     * Задел для инструмента Sampler: хроматическое воспроизведение загруженного аудиофайла дорожки по нотам Piano Roll
+     * Хроматическое воспроизведение загруженного аудиофайла дорожки по нотам Piano Roll (режим Sampler)
      */
     triggerChromaticallyOnSamplerTrack(trackId, midiPitch, durationSec, time, velocity = 0.85, chain = null) {
         const inst = this.editor.instrumentTypes[trackId];
@@ -1123,10 +1136,6 @@ class AudioSampleManager {
 
     // --- ЭКСПОРТ / ИМПОРТ В ОБЛАКО GOOGLE DRIVE (ПАПКА "Samples") И MUSICXML ---
 
-    /**
-     * Перед сохранением проекта на Google Диск точечно читает бинарник из IndexedDB,
-     * кодирует в base64 только на время POST-запроса и сразу освобождает строку из ОЗУ.
-     */
     async syncAllSamplesToGoogleDrive(gasUrl, userName) {
         if (!gasUrl || !navigator.onLine) return;
         const usedSourceIds = new Set();
@@ -1165,7 +1174,7 @@ class AudioSampleManager {
                         base64Data: transientBase64
                     })
                 });
-                transientBase64 = null; // Немедленно отпускаем ссылку для Garbage Collector!
+                transientBase64 = null;
                 const res = await response.json();
                 if (res && res.success && res.fileId) {
                     src.driveFileId = res.fileId;
@@ -1226,18 +1235,21 @@ class AudioSampleManager {
         const decodeCtx = this._getDecodeContext();
 
         for (const sMeta of sourcesList) {
+            this._importingSourceIds.add(sMeta.id);
+
             if (this.sources.has(sMeta.id)) {
                 const existing = this.sources.get(sMeta.id);
                 if (sMeta.driveFileId && !existing.driveFileId) {
                     existing.driveFileId = sMeta.driveFileId;
                 }
+                this._importingSourceIds.delete(sMeta.id);
                 continue;
             }
 
             let rawBuffer = null;
             let mimeType = sMeta.mimeType || 'audio/mpeg';
 
-            // Шаг А: локальный IndexedDB (работает мгновенно и полностью оффлайн!)
+            // Шаг А: локальный IndexedDB
             const cached = await this.loadSourceFromIDB(sMeta.id);
             if (cached?.arrayBuffer) {
                 rawBuffer = cached.arrayBuffer.slice(0);
@@ -1246,7 +1258,7 @@ class AudioSampleManager {
                 rawBuffer = this.base64ToArrayBuffer(cached.base64);
                 mimeType = cached.mimeType || mimeType;
             }
-            // Шаг Б: скачивание из папки Samples на Google Диске по driveFileId (если онлайн)
+            // Шаг Б: скачивание из папки Samples на Google Диске по driveFileId
             else if (sMeta.driveFileId && gasUrl && navigator.onLine) {
                 try {
                     console.log('[Sampler] Скачивание сэмпла с Google Диска, ID:', sMeta.driveFileId);
@@ -1276,7 +1288,7 @@ class AudioSampleManager {
 
             if (rawBuffer) {
                 try {
-                    const audioBuffer = await decodeCtx.decodeAudioData(rawBuffer);
+                    const audioBuffer = await decodeCtx.decodeAudioData(rawBuffer.slice(0));
                     const peaks = this.computeWaveformPeaks(audioBuffer, 600);
                     const restoredSrc = {
                         id: sMeta.id,
@@ -1292,6 +1304,8 @@ class AudioSampleManager {
                     console.warn('[Sampler] Ошибка декодирования сэмпла:', decErr);
                 }
             }
+
+            this._importingSourceIds.delete(sMeta.id);
         }
 
         this.selectedClip = null;
