@@ -48,7 +48,7 @@ async function saveStudioProject() {
 
 class UserService {
     constructor() {
-        this.gasUrl = 'https://script.google.com/macros/s/AKfycbxYYVmJbKbEw6V0wNmXFLwzb_5qrKAlrpFSlJZhtovxL8GIiZIkEFxu-ZwVcnLBhr4c/exec';
+        this.gasUrl = 'https://script.google.com/macros/s/AKfycbzGZkI84SUWtbg6AnPrUtHM0tiY_aWOOURPLa4NgBNtV5rZj3YYEhY40fjUSgUTdHE6/exec';
         this.currentUser = this._safeReadJson('app_user', null);
         this.cachedTasks = this._safeReadJson('daw_cached_tasks_list', []);
         this.cachedUserProjects = this._safeReadJson(this._getUserProjectsCacheKey(), []);
