@@ -91,6 +91,11 @@ class PianoRoll {
             this.synthPlugin = new SynthPluginManager(this, this.instrumentEngine);
             window.synthPlugin = this.synthPlugin;
         }
+		
+		if (typeof MidiKeyboardManager !== 'undefined' && this.instrumentEngine) {
+            this.midiKeyboard = new MidiKeyboardManager(this, this.instrumentEngine);
+            window.midiKeyboard = this.midiKeyboard;
+        }
 
         this.renderInitialInstruments();
 
@@ -3013,6 +3018,7 @@ class PianoRoll {
 		if (this.instrumentTypes[trackId]?.timbre === 'synth') {
             menu.appendChild(createItem('Окно синтезатора', '🌈', () => this.synthPlugin?.openForTrack(trackId)));
         }
+		
 
         menu.appendChild(createItem('VST-плагин', '🔌', () => {}, true, 'Скоро'));
         menu.appendChild(createItem('MIDI клавиатура', '⌨️', () => {}, true, 'Скоро'));
